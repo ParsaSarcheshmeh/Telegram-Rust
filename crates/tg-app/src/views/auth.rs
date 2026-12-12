@@ -178,10 +178,10 @@ pub fn sign_in_view<'a>(
             );
         }
 
-        AuthStage::AwaitingCode { phone } => {
+        AuthStage::AwaitingCode { .. } => {
             body = body
                 .push(
-                    text(format!("Enter the code Telegram sent to {phone}"))
+                    text("Enter the verification code sent to your Telegram app / SMS")
                         .size(13.5)
                         .color(to_color(palette.text_primary)),
                 )
@@ -205,6 +205,15 @@ pub fn sign_in_view<'a>(
                     .padding([11, 16])
                     .style(accent_button_style(palette))
                     .on_press(Message::SubmitLoginCode),
+                )
+                .push(
+                    button(
+                        container(text("← Back").size(12.5)).center_x(Length::Fill),
+                    )
+                    .width(Length::Fill)
+                    .padding([7, 12])
+                    .style(icon_button_style(palette, false))
+                    .on_press(Message::OpenSignInScreen),
                 );
         }
 
@@ -241,6 +250,15 @@ pub fn sign_in_view<'a>(
                     .padding([11, 16])
                     .style(accent_button_style(palette))
                     .on_press(Message::Submit2FAPassword),
+                )
+                .push(
+                    button(
+                        container(text("← Back").size(12.5)).center_x(Length::Fill),
+                    )
+                    .width(Length::Fill)
+                    .padding([7, 12])
+                    .style(icon_button_style(palette, false))
+                    .on_press(Message::OpenSignInScreen),
                 );
         }
 
@@ -327,6 +345,7 @@ pub fn sign_in_view<'a>(
                 };
 
                 let phone_input = text_input(local_placeholder, &settings.last_phone)
+                    .secure(settings.privacy.hide_sensitive_info)
                     .on_input(Message::PhoneChanged)
                     .on_submit(Message::ConnectLiveMtProto)
                     .padding([11, 14])
@@ -335,15 +354,20 @@ pub fn sign_in_view<'a>(
 
                 let (preview_str, preview_col) = if settings.last_phone.trim().is_empty() {
                     (
-                        format!("{} {} ...", i18n.t("signin.will_send_to"), country_code),
+                        format!(
+                            "Country code {} active • Phone input masked for privacy",
+                            country_code
+                        ),
                         palette.text_muted,
                     )
                 } else {
                     match normalize_phone_number(country_code, &settings.last_phone) {
-                        Ok(e164) => (
-                            format!("{} {e164}", i18n.t("signin.will_send_to")),
-                            palette.success,
-                        ),
+                        Ok(_) => {
+                            let c_label = selected_country
+                                .map(|c| c.to_string())
+                                .unwrap_or_else(|| country_code.to_string());
+                            (format!("✓ Valid {c_label} number (hidden for privacy)"), palette.success)
+                        }
                         Err(err) => (err.to_string(), palette.warning),
                     }
                 };
@@ -416,6 +440,7 @@ pub fn sign_in_view<'a>(
                     .size(11.5)
                     .color(to_color(palette.text_secondary)),
                 text_input("API Hash", &settings.api_hash)
+                    .secure(true)
                     .on_input(Message::ApiHashChanged)
                     .padding([8, 10])
                     .size(13)

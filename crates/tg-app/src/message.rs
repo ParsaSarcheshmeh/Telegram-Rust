@@ -97,6 +97,7 @@ pub enum Message {
     ToggleAntiDeleteVault(bool),
     ToggleReadReceipts(bool),
     ToggleTypingStatus(bool),
+    ToggleHideSensitiveInfo(bool),
 
     // Live MTProto Auth & Connection
     SelectSignInMethod(SignInMethod),

@@ -1051,6 +1051,10 @@ impl TelegramApp {
                 self.settings.privacy.send_typing_status = v;
                 self.persist_settings();
             }
+            Message::ToggleHideSensitiveInfo(v) => {
+                self.settings.privacy.hide_sensitive_info = v;
+                self.persist_settings();
+            }
 
             // Live MTProto 2.0 Auth & Sign-In Screen
             Message::SelectSignInMethod(method) => {
@@ -1306,6 +1310,10 @@ impl TelegramApp {
                 }
                 if let AuthStage::Authorized(ref profile) = stage {
                     self.me = profile.clone();
+                    // Wipe transient credentials from memory immediately after login
+                    self.settings.last_phone.clear();
+                    self.login_code.clear();
+                    self.password_2fa.clear();
                     self.settings_open = None;
                     self.dialogs_loading = true;
                     self.show_toast("Signed in via live Telegram MTProto 2.0!", false);
@@ -1693,11 +1701,14 @@ impl TelegramApp {
         }
 
         if let Some(tab) = self.settings_open {
-            let data_dir_label = self
-                .store
-                .as_ref()
-                .map(|s| s.data_dir().display().to_string())
-                .unwrap_or_else(|| "In-Memory".into());
+            let data_dir_label = if self.settings.privacy.hide_sensitive_info {
+                "~/.local/share/TelegramRust (hidden for privacy)".to_string()
+            } else {
+                self.store
+                    .as_ref()
+                    .map(|s| s.data_dir().display().to_string())
+                    .unwrap_or_else(|| "In-Memory".into())
+            };
             layers = layers.push(modals::settings_modal(
                 &palette,
                 &self.i18n,

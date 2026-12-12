@@ -102,6 +102,12 @@ pub struct PrivacyConfig {
     pub anti_delete_vault: bool,
     pub send_typing_status: bool,
     pub send_read_receipts: bool,
+    #[serde(default = "default_true")]
+    pub hide_sensitive_info: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for PrivacyConfig {
@@ -111,6 +117,7 @@ impl Default for PrivacyConfig {
             anti_delete_vault: true,
             send_typing_status: true,
             send_read_receipts: true,
+            hide_sensitive_info: true,
         }
     }
 }
@@ -279,11 +286,15 @@ impl LocalStore {
         if settings.api_hash.trim().is_empty() {
             settings.api_hash = DEFAULT_TG_API_HASH.into();
         }
+        // Never persist phone number on disk in plain settings
+        settings.last_phone.clear();
         settings
     }
 
     pub fn save_settings(&self, settings: &AppSettings) -> Result<(), StorageError> {
-        let json = serde_json::to_string(settings)?;
+        let mut sanitized = settings.clone();
+        sanitized.last_phone.clear();
+        let json = serde_json::to_string(&sanitized)?;
         self.conn.execute(
             "INSERT INTO kv_store(key, value) VALUES('app_settings', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",

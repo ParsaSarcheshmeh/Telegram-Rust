@@ -62,9 +62,14 @@ pub fn navigation_drawer<'a>(
                     ..Font::with_name("Vazirmatn")
                 })
                 .color(to_color(tg_theme::Rgba::rgb(255, 255, 255))),
-            text(me.phone.clone())
-                .size(12)
-                .color(to_color(tg_theme::Rgba::rgba(255, 255, 255, 210))),
+            text(
+                me.username
+                    .as_deref()
+                    .map(|u| format!("@{u}"))
+                    .unwrap_or_else(|| "Private Account".into()),
+            )
+            .size(12)
+            .color(to_color(tg_theme::Rgba::rgba(255, 255, 255, 210))),
         ]
         .spacing(6),
     )
@@ -409,7 +414,7 @@ fn account_tab<'a>(
         AuthStage::Demo => i18n.t("auth.mode_demo").to_string(),
         AuthStage::Connecting => i18n.t("signin.connecting").to_string(),
         AuthStage::AwaitingPhone => "Connected! Enter phone number or start QR Login.".into(),
-        AuthStage::AwaitingCode { phone } => format!("Code sent to {phone}"),
+        AuthStage::AwaitingCode { .. } => "Verification code sent to your Telegram app".into(),
         AuthStage::Awaiting2FA { hint } => format!("2FA Password required (hint: {hint})"),
         AuthStage::AwaitingQr { .. } => i18n.t("auth.qr_hint").to_string(),
         AuthStage::Authorized(acc) => format!(
@@ -457,13 +462,15 @@ fn account_tab<'a>(
         .push(text(i18n.t("auth.api_hash")).size(12).color(to_color(palette.text_secondary)))
         .push(
             text_input("32-character hex API hash", &settings.api_hash)
+                .secure(true)
                 .on_input(Message::ApiHashChanged)
                 .padding([8, 12])
                 .style(telegram_input_style(palette, 10.0)),
         )
         .push(text(i18n.t("auth.phone")).size(12).color(to_color(palette.text_secondary)))
         .push(
-            text_input("+98912...", &settings.last_phone)
+            text_input("Phone number (masked)", &settings.last_phone)
+                .secure(settings.privacy.hide_sensitive_info)
                 .on_input(Message::PhoneChanged)
                 .padding([8, 12])
                 .style(telegram_input_style(palette, 10.0)),
@@ -780,6 +787,9 @@ fn privacy_tab<'a>(
         checkbox(p.send_typing_status)
             .label("Send Typing Indicator")
             .on_toggle(Message::ToggleTypingStatus),
+        checkbox(p.hide_sensitive_info)
+            .label("Hide Phone Numbers, API Keys & Sensitive Data (Privacy Mode)")
+            .on_toggle(Message::ToggleHideSensitiveInfo),
         Space::new().height(8),
         button(text(i18n.t("nav.vault")).size(13))
             .padding([9, 16])

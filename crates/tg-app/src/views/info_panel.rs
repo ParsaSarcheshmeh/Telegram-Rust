@@ -108,13 +108,10 @@ pub fn info_panel_view<'a>(
     .spacing(8)
     .padding([4, 16]);
 
-    // Metadata fields
+    // Metadata fields (never expose phone numbers when privacy protection is enabled)
     let mut meta_col = Column::new().spacing(10).padding([10, 16]);
     if let Some(u) = &dialog.username {
         meta_col = meta_col.push(info_field(palette, i18n.t("info.username"), &format!("@{u}")));
-    }
-    if let Some(ph) = &dialog.phone {
-        meta_col = meta_col.push(info_field(palette, i18n.t("info.phone"), ph));
     }
     if let Some(bio) = &dialog.bio {
         meta_col = meta_col.push(info_field(palette, i18n.t("info.bio"), bio));

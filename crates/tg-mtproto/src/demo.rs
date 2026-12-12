@@ -20,9 +20,9 @@ pub fn build_demo_dataset() -> DemoDataset {
     let now = Utc::now().timestamp();
     let me = AccountProfile {
         id: 100_000_001,
-        display_name: "Parsa Sarcheshmeh".into(),
-        username: Some("parsasarcheshmeh".into()),
-        phone: "+98 912 000 0000".into(),
+        display_name: "Telegram Rust User".into(),
+        username: Some("telegram_rust".into()),
+        phone: String::new(),
         dc_id: 4,
         tl_layer: grammers_tl_types::LAYER,
     };
@@ -107,7 +107,7 @@ pub fn build_demo_dataset() -> DemoDataset {
             id: 4,
             title: "سارا محمدی".into(),
             username: Some("sara_m".into()),
-            phone: Some("+98 912 345 6789".into()),
+            phone: None,
             bio: Some("UI/UX Designer • تهران".into()),
             kind: ChatKind::Private,
             verified: false,
@@ -132,7 +132,7 @@ pub fn build_demo_dataset() -> DemoDataset {
             id: 5,
             title: "Alex Mercer".into(),
             username: Some("alexmercer".into()),
-            phone: Some("+1 415 555 0194".into()),
+            phone: None,
             bio: Some("Systems engineer working on async networking & compilers.".into()),
             kind: ChatKind::Private,
             verified: false,

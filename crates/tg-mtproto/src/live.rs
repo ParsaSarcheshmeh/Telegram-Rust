@@ -24,12 +24,14 @@ use grammers_client::peer::Peer;
 use grammers_client::update::Update;
 use grammers_client::{Client, SignInError};
 use grammers_mtsender::{ConnectionParams, InvocationError, SenderPool, SenderPoolRunner, UpdatesConfiguration};
+use grammers_session::Session as _;
 use grammers_session::types::PeerRef;
 use grammers_tl_types as tl;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
+use crate::phone::normalize_digits;
 use crate::session::FileSession;
 use crate::types::{
     AccountProfile, AuthStage, ChatKind, ChatMessage, DialogItem, MediaAttachment, PollOption,
@@ -38,6 +40,7 @@ use crate::types::{
 
 struct ActiveConnection {
     client: Client,
+    session: Arc<FileSession>,
     api_id: i32,
     api_hash: String,
     media_cache_dir: PathBuf,
@@ -119,6 +122,7 @@ pub fn spawn_mtproto_actor() -> (
                                         spawn_update_listener(client.clone(), updates, evt_tx.clone());
                                     let mut conn = ActiveConnection {
                                         client,
+                                        session: Arc::clone(&session),
                                         api_id,
                                         api_hash,
                                         media_cache_dir,
@@ -136,6 +140,7 @@ pub fn spawn_mtproto_actor() -> (
                                         spawn_update_listener(client.clone(), updates, evt_tx.clone());
                                     let mut conn = ActiveConnection {
                                         client,
+                                        session: Arc::clone(&session),
                                         api_id,
                                         api_hash,
                                         media_cache_dir,
@@ -214,7 +219,11 @@ pub fn spawn_mtproto_actor() -> (
                 TelegramCommand::SubmitLoginCode { code } => {
                     if let Some(conn) = active.as_mut() {
                         if let Some(token) = conn.login_token.as_ref() {
-                            match conn.client.sign_in(token, code.trim()).await {
+                            let clean_code: String = normalize_digits(&code)
+                                .chars()
+                                .filter(|c| c.is_ascii_digit())
+                                .collect();
+                            match conn.client.sign_in(token, &clean_code).await {
                                 Ok(_user) => {
                                     conn.login_token = None;
                                     let profile = fetch_me_profile(&conn.client).await;
@@ -230,9 +239,15 @@ pub fn spawn_mtproto_actor() -> (
                                         AuthStage::Awaiting2FA { hint },
                                     ));
                                 }
+                                Err(SignInError::InvalidCode) => {
+                                    let _ = evt_tx.send(TelegramEvent::Toast {
+                                        message: "Invalid or expired login code. Please check and try again.".into(),
+                                        is_error: true,
+                                    });
+                                }
                                 Err(e) => {
                                     let _ = evt_tx.send(TelegramEvent::Toast {
-                                        message: format!("Sign-in failed: {e}"),
+                                        message: friendly_sign_in_error(&e),
                                         is_error: true,
                                     });
                                 }
@@ -242,37 +257,73 @@ pub fn spawn_mtproto_actor() -> (
                 }
 
                 TelegramCommand::Submit2FAPassword { password } => {
+                    if password.is_empty() {
+                        let _ = evt_tx.send(TelegramEvent::Toast {
+                            message: "Please enter your Two-Step Verification password.".into(),
+                            is_error: true,
+                        });
+                        continue;
+                    }
                     if let Some(conn) = active.as_mut() {
-                        if let Some(pw_token) = conn.password_token.take() {
-                            match conn
-                                .client
-                                .check_password(pw_token, password.as_bytes())
-                                .await
-                            {
-                                Ok(_user) => {
-                                    let profile = fetch_me_profile(&conn.client).await;
-                                    let _ = evt_tx.send(TelegramEvent::AuthStageChanged(
-                                        AuthStage::Authorized(profile),
-                                    ));
-                                    load_dialogs_into(conn, &evt_tx).await;
+                        // Always fetch a fresh `account.getPassword` SRP challenge right before
+                        // verifying so `SRP_ID_INVALID` (expired or already-used srp_id) never occurs!
+                        let fresh_token = match conn
+                            .client
+                            .invoke(&tl::functions::account::GetPassword {})
+                            .await
+                        {
+                            Ok(tl::enums::account::Password::Password(pw)) => {
+                                Ok(PasswordToken::new(pw))
+                            }
+                            Err(e) => match conn.password_token.take() {
+                                Some(existing) => Ok(existing),
+                                None => Err(e),
+                            },
+                        };
+
+                        match fresh_token {
+                            Ok(pw_token) => {
+                                let hint = pw_token.hint().unwrap_or("").to_string();
+                                match conn
+                                    .client
+                                    .check_password(pw_token, password.as_bytes())
+                                    .await
+                                {
+                                    Ok(_user) => {
+                                        conn.password_token = None;
+                                        let profile = fetch_me_profile(&conn.client).await;
+                                        let _ = evt_tx.send(TelegramEvent::AuthStageChanged(
+                                            AuthStage::Authorized(profile),
+                                        ));
+                                        load_dialogs_into(conn, &evt_tx).await;
+                                    }
+                                    Err(SignInError::InvalidPassword(pw_token)) => {
+                                        let h = pw_token.hint().unwrap_or(&hint).to_string();
+                                        conn.password_token = Some(pw_token);
+                                        let _ = evt_tx.send(TelegramEvent::Toast {
+                                            message: "Incorrect 2FA cloud password. Please try again.".into(),
+                                            is_error: true,
+                                        });
+                                        let _ = evt_tx.send(TelegramEvent::AuthStageChanged(
+                                            AuthStage::Awaiting2FA { hint: h },
+                                        ));
+                                    }
+                                    Err(e) => {
+                                        let _ = evt_tx.send(TelegramEvent::Toast {
+                                            message: friendly_sign_in_error(&e),
+                                            is_error: true,
+                                        });
+                                        let _ = evt_tx.send(TelegramEvent::AuthStageChanged(
+                                            AuthStage::Awaiting2FA { hint },
+                                        ));
+                                    }
                                 }
-                                Err(SignInError::InvalidPassword(pw_token)) => {
-                                    let hint = pw_token.hint().unwrap_or("").to_string();
-                                    conn.password_token = Some(pw_token);
-                                    let _ = evt_tx.send(TelegramEvent::Toast {
-                                        message: "Incorrect 2FA cloud password".into(),
-                                        is_error: true,
-                                    });
-                                    let _ = evt_tx.send(TelegramEvent::AuthStageChanged(
-                                        AuthStage::Awaiting2FA { hint },
-                                    ));
-                                }
-                                Err(e) => {
-                                    let _ = evt_tx.send(TelegramEvent::Toast {
-                                        message: format!("2FA error: {e}"),
-                                        is_error: true,
-                                    });
-                                }
+                            }
+                            Err(e) => {
+                                let _ = evt_tx.send(TelegramEvent::Toast {
+                                    message: format!("Could not fetch 2FA parameters: {e}"),
+                                    is_error: true,
+                                });
                             }
                         }
                     }
@@ -771,6 +822,8 @@ async fn export_qr_login(
             load_dialogs_into(conn, evt_tx).await;
         }
         Ok(tl::enums::auth::LoginToken::MigrateTo(mig)) => {
+            // Migrate home_dc_id FIRST so subsequent GetPassword / CheckPassword / GetDialogs hit the right DC!
+            let _ = conn.session.set_home_dc_id(mig.dc_id).await;
             let import = tl::functions::auth::ImportLoginToken { token: mig.token };
             match conn.client.invoke_in_dc(mig.dc_id, &import).await {
                 Ok(_) => {
@@ -877,7 +930,8 @@ async fn fetch_me_profile(client: &Client) -> AccountProfile {
             id: me.id().bare_id().unwrap_or(0),
             display_name: me.full_name(),
             username: me.username().map(ToString::to_string),
-            phone: me.phone().unwrap_or("").to_string(),
+            // Privacy-first: never expose user's raw phone number in UI state
+            phone: String::new(),
             dc_id: 2,
             tl_layer: tl::LAYER,
         },
@@ -914,7 +968,7 @@ fn extract_peer_meta(peer: &Peer) -> (ChatKind, bool, bool, String, Option<Strin
                 u.verified(),
                 online,
                 status,
-                u.phone().map(ToString::to_string),
+                None,
             )
         }
         Peer::Group(_) => (ChatKind::Group, false, false, "group".into(), None),
@@ -1290,6 +1344,31 @@ fn convert_message(
         media,
         reactions,
         deleted_in_vault: false,
+    }
+}
+
+fn friendly_sign_in_error(err: &SignInError) -> String {
+    match err {
+        SignInError::InvalidCode => "Invalid verification code.".into(),
+        SignInError::InvalidPassword(_) => "Incorrect Two-Step Verification password.".into(),
+        SignInError::SignUpRequired => {
+            "This number is not registered on Telegram. Please sign up on Telegram Mobile first."
+                .into()
+        }
+        SignInError::PasswordRequired(_) => "Two-Step Verification password required.".into(),
+        SignInError::Other(InvocationError::Rpc(rpc)) => match rpc.name.as_str() {
+            "PASSWORD_HASH_INVALID" => "Incorrect Two-Step Verification password.".into(),
+            "SRP_ID_INVALID" => "Password session expired. Please click Unlock again.".into(),
+            "PHONE_CODE_EXPIRED" => "Verification code expired. Request a new code.".into(),
+            "PHONE_CODE_INVALID" => "Invalid verification code.".into(),
+            "FLOOD_WAIT" => format!(
+                "Too many attempts. Please wait {} seconds before retrying.",
+                rpc.value.unwrap_or(60)
+            ),
+            "SESSION_PASSWORD_NEEDED" => "Two-Step Verification password required.".into(),
+            other => format!("Telegram auth error ({other})"),
+        },
+        SignInError::Other(e) => format!("Connection error: {e}"),
     }
 }
 
