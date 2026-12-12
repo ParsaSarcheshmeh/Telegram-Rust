@@ -206,10 +206,24 @@ pub fn info_panel_view<'a>(
 }
 
 fn info_field<'a>(palette: &TelegramPalette, label: &str, value: &str) -> Element<'a, Message> {
+    let val_rtl = tg_i18n::is_text_rtl(value);
+    let display = if val_rtl {
+        format!("\u{200F}{value}")
+    } else {
+        value.to_string()
+    };
     column![
-        text(value.to_string())
-            .size(13)
-            .color(to_color(palette.text_primary)),
+        container(
+            text(display)
+                .size(13)
+                .color(to_color(palette.text_primary)),
+        )
+        .width(Length::Fill)
+        .align_x(if val_rtl {
+            iced::alignment::Horizontal::Right
+        } else {
+            iced::alignment::Horizontal::Left
+        }),
         text(label.to_string())
             .size(11)
             .color(to_color(palette.text_secondary)),

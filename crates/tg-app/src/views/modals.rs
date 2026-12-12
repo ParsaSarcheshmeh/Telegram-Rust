@@ -559,30 +559,35 @@ fn appearance_tab<'a>(
         );
     }
 
-    let mut swatches = Row::new().spacing(8);
-    swatches = swatches.push(
-        button(text("Default").size(11))
-            .padding([6, 10])
+    let mut swatches_row1 = Row::new().spacing(8);
+    let mut swatches_row2 = Row::new().spacing(8);
+    swatches_row1 = swatches_row1.push(
+        button(text("Default").size(11.5))
+            .padding([6, 11])
             .style(subtle_chip_button_style(palette, c.custom_accent.is_none()))
             .on_press(Message::SelectAccentColor(None)),
     );
-    for &(name, color) in &ACCENT_PRESETS {
+    for (idx, &(name, color)) in ACCENT_PRESETS.iter().enumerate() {
         let selected = c.custom_accent == Some(color);
-        swatches = swatches.push(
-            button(
-                row![
-                    container(Space::new().width(10).height(10))
-                        .style(move |_| pill_badge_style(color, 5.0)),
-                    text(name).size(11),
-                ]
-                .spacing(5)
-                .align_y(Alignment::Center),
-            )
-            .padding([6, 9])
-            .style(subtle_chip_button_style(palette, selected))
-            .on_press(Message::SelectAccentColor(Some(color))),
-        );
+        let btn = button(
+            row![
+                container(Space::new().width(10).height(10))
+                    .style(move |_| pill_badge_style(color, 5.0)),
+                text(name).size(11.5),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .padding([6, 10])
+        .style(subtle_chip_button_style(palette, selected))
+        .on_press(Message::SelectAccentColor(Some(color)));
+        if idx < 4 {
+            swatches_row1 = swatches_row1.push(btn);
+        } else {
+            swatches_row2 = swatches_row2.push(btn);
+        }
     }
+    let swatches_grid = column![swatches_row1, swatches_row2].spacing(8);
 
     let hex_row = row![
         text_input("#2aabee", custom_accent_hex)
@@ -641,8 +646,7 @@ fn appearance_tab<'a>(
         section_title(palette, i18n.t("settings.theme_preset")),
         presets,
         section_title(palette, i18n.t("settings.accent_color")),
-        scrollable(swatches)
-            .direction(scrollable::Direction::Horizontal(Default::default())),
+        swatches_grid,
         text(i18n.t("settings.custom_hex"))
             .size(11.5)
             .color(to_color(palette.text_secondary)),

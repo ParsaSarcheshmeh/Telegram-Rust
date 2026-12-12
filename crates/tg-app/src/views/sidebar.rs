@@ -1,11 +1,12 @@
-//! Authentic Telegram Desktop Chat List Sidebar with search, live status,
-//! pinned chats, circular avatars, checkmarks, drafts, unread pills, and RTL support.
+//! Authentic Telegram Desktop Chat List Sidebar with non-overlapping single-line rows,
+//! circular avatars with Persian/English initials, read ticks, drafts, and RTL mirroring.
 
 use std::collections::HashMap;
 
+use iced::alignment::Horizontal;
 use iced::widget::{Column, Space, button, column, container, row, scrollable, text, text_input};
 use iced::{Alignment, Element, Font, Length};
-use tg_i18n::I18n;
+use tg_i18n::{I18n, is_text_rtl};
 use tg_mtproto::{AuthStage, ChatFolder, DialogItem};
 use tg_theme::{FolderLayout, TelegramPalette};
 
@@ -56,27 +57,26 @@ pub fn sidebar_view<'a>(
         row![search_box].align_y(Alignment::Center)
     };
 
-    // Subtle live MTProto / Demo connection strip
+    // Subtle live MTProto / Demo connection strip (fully localized!)
     let (conn_label, conn_dot) = match auth_stage {
-        AuthStage::Demo => ("Demo Sandbox • Click to connect MTProto 2.0", palette.warning),
-        AuthStage::Authorized(acc) => (
-            if acc.username.is_some() {
-                "MTProto 2.0 Connected"
-            } else {
-                "MTProto 2.0 Live"
-            },
-            palette.success,
-        ),
+        AuthStage::Demo => (i18n.t("auth.mode_demo"), palette.warning),
+        AuthStage::Authorized(_) => (i18n.t("auth.connected"), palette.success),
         AuthStage::Connecting => ("Connecting to Telegram DC...", palette.accent),
-        _ => ("Not Connected • Open Account Login", palette.text_muted),
+        _ => (i18n.t("auth.disconnected"), palette.text_muted),
     };
 
     let status_pill = button(
         row![
-            container(Space::new().width(7).height(7)).style(move |_| pill_badge_style(conn_dot, 4.0)),
-            text(conn_label)
-                .size(11)
-                .color(to_color(palette.text_secondary)),
+            container(Space::new().width(7).height(7))
+                .style(move |_| pill_badge_style(conn_dot, 4.0)),
+            container(
+                text(conn_label.to_string())
+                    .size(11)
+                    .wrapping(text::Wrapping::None)
+                    .color(to_color(palette.text_secondary)),
+            )
+            .width(Length::Fill)
+            .clip(true),
         ]
         .spacing(7)
         .align_y(Alignment::Center),
@@ -128,56 +128,78 @@ pub fn sidebar_view<'a>(
         };
 
         let time_str = i18n.fmt_time(dialog.last_message_time);
-        let ticks = if dialog.last_message_outgoing {
-            if dialog.last_message_read {
-                "✓✓ "
-            } else {
-                "✓ "
-            }
+        let tick_color = if selected {
+            palette.sidebar_active_text.with_alpha(0.88)
+        } else if dialog.last_message_read {
+            palette.read_tick
         } else {
-            ""
+            palette.text_muted
         };
 
-        let title_elem = {
-            let mut r = row![
-                text(dialog.title.clone())
-                    .size(14)
-                    .font(Font {
-                        weight: iced::font::Weight::Bold,
-                        ..Font::with_name("Vazirmatn")
-                    })
-                    .color(to_color(title_color))
-            ]
-            .spacing(4)
-            .align_y(Alignment::Center);
-            if dialog.verified {
-                r = r.push(icons::verified(
-                    14.0,
-                    if selected {
-                        palette.sidebar_active_text
-                    } else {
-                        palette.accent
-                    },
-                ));
-            }
-            r
-        };
+        let mut meta_time_row = row![].spacing(3).align_y(Alignment::Center);
+        if dialog.last_message_outgoing {
+            meta_time_row = meta_time_row.push(
+                text(if dialog.last_message_read { "✓✓" } else { "✓" })
+                    .size(10.5)
+                    .wrapping(text::Wrapping::None)
+                    .color(to_color(tick_color)),
+            );
+        }
+        meta_time_row = meta_time_row.push(
+            text(time_str)
+                .size(11)
+                .wrapping(text::Wrapping::None)
+                .color(to_color(if selected {
+                    palette.sidebar_active_text.with_alpha(0.88)
+                } else {
+                    palette.text_muted
+                })),
+        );
 
-        let meta_time = text(format!("{ticks}{time_str}"))
-            .size(11)
-            .color(to_color(if selected {
-                palette.sidebar_active_text.with_alpha(0.85)
-            } else if dialog.last_message_outgoing && dialog.last_message_read {
-                palette.read_tick
+        let title_display = truncate_preview(&dialog.title, 20);
+        let title_rtl = is_text_rtl(&dialog.title);
+        let title_text = text(if title_rtl {
+            format!("\u{200F}{title_display}")
+        } else {
+            title_display
+        })
+        .size(13.5)
+        .wrapping(text::Wrapping::None)
+        .font(Font {
+            weight: iced::font::Weight::Bold,
+            ..Font::with_name("Vazirmatn")
+        })
+        .color(to_color(title_color));
+
+        let mut title_group = row![title_text].spacing(4).align_y(Alignment::Center);
+        if dialog.verified {
+            title_group = title_group.push(icons::verified(
+                13.5,
+                if selected {
+                    palette.sidebar_active_text
+                } else {
+                    palette.accent
+                },
+            ));
+        }
+
+        // Clipped fill container ensures title NEVER collides with timestamp
+        let title_slot = container(title_group)
+            .width(Length::Fill)
+            .align_x(if rtl {
+                Horizontal::Right
             } else {
-                palette.text_muted
-            }));
+                Horizontal::Left
+            })
+            .clip(true);
 
         let top_line = if rtl {
-            row![meta_time, Space::new().width(Length::Fill), title_elem]
+            row![meta_time_row, title_slot]
         } else {
-            row![title_elem, Space::new().width(Length::Fill), meta_time]
+            row![title_slot, meta_time_row]
         }
+        .spacing(8)
+        .width(Length::Fill)
         .align_y(Alignment::Center);
 
         // Preview line (Draft takes priority like Telegram Desktop!)
@@ -185,36 +207,58 @@ pub fn sidebar_view<'a>(
             row![
                 text(format!("{} ", i18n.t("chat.draft")))
                     .size(12)
+                    .wrapping(text::Wrapping::None)
                     .color(to_color(if selected {
                         palette.sidebar_active_text
                     } else {
                         palette.danger
                     })),
-                text(truncate_preview(draft, 28))
+                text(truncate_preview(draft, 22))
                     .size(12)
+                    .wrapping(text::Wrapping::None)
                     .color(to_color(sub_color)),
             ]
+            .align_y(Alignment::Center)
             .into()
         } else if let Some(sender) = &dialog.last_message_sender {
+            let preview_str = truncate_preview(&dialog.last_message_preview, 20);
             row![
                 text(format!("{sender}: "))
                     .size(12)
+                    .wrapping(text::Wrapping::None)
                     .color(to_color(if selected {
                         palette.sidebar_active_text
                     } else {
                         palette.accent
                     })),
-                text(truncate_preview(&dialog.last_message_preview, 26))
+                text(preview_str)
                     .size(12)
+                    .wrapping(text::Wrapping::None)
                     .color(to_color(sub_color)),
             ]
+            .align_y(Alignment::Center)
             .into()
         } else {
-            text(truncate_preview(&dialog.last_message_preview, 34))
-                .size(12)
-                .color(to_color(sub_color))
-                .into()
+            let p_str = truncate_preview(&dialog.last_message_preview, 26);
+            text(if is_text_rtl(&p_str) {
+                format!("\u{200F}{p_str}")
+            } else {
+                p_str
+            })
+            .size(12)
+            .wrapping(text::Wrapping::None)
+            .color(to_color(sub_color))
+            .into()
         };
+
+        let preview_slot = container(preview_widget)
+            .width(Length::Fill)
+            .align_x(if rtl {
+                Horizontal::Right
+            } else {
+                Horizontal::Left
+            })
+            .clip(true);
 
         let badge_widget: Element<'a, Message> = if dialog.unread_count > 0 {
             let bg = if selected {
@@ -232,6 +276,7 @@ pub fn sidebar_view<'a>(
             container(
                 text(i18n.fmt_number(dialog.unread_count))
                     .size(11)
+                    .wrapping(text::Wrapping::None)
                     .font(Font {
                         weight: iced::font::Weight::Bold,
                         ..Font::with_name("Vazirmatn")
@@ -256,10 +301,12 @@ pub fn sidebar_view<'a>(
         };
 
         let bottom_line = if rtl {
-            row![badge_widget, Space::new().width(Length::Fill), preview_widget]
+            row![badge_widget, preview_slot]
         } else {
-            row![preview_widget, Space::new().width(Length::Fill), badge_widget]
+            row![preview_slot, badge_widget]
         }
+        .spacing(8)
+        .width(Length::Fill)
         .align_y(Alignment::Center);
 
         let text_col = column![top_line, bottom_line]
@@ -287,9 +334,10 @@ pub fn sidebar_view<'a>(
                 row![av, text_col]
             }
             .spacing(11)
+            .width(Length::Fill)
             .align_y(Alignment::Center)
         } else {
-            row![text_col].align_y(Alignment::Center)
+            row![text_col].width(Length::Fill).align_y(Alignment::Center)
         };
 
         let chat_btn = button(row_body)

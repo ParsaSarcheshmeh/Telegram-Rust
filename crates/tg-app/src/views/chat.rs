@@ -1,10 +1,9 @@
 //! Authentic Telegram Desktop Main Chat View:
-//! - Header bar with avatar, verified badge, status, search-in-chat, mute, info toggle
-//! - Pinned message banner
-//! - Layered GPU Wallpaper Canvas + Scrollable Telegram Message Bubbles
-//! - Rich media cards (Photo, Document, Voice Waveform, Sticker, Interactive Poll)
-//! - Reply quote bar, Forwarded header, Clickable Reactions, Action bar
-//! - Rich Composer Bar with Reply/Edit banner, Emoji popover, Attach, Silent Send, Paper-Plane Send
+//! - Tight shrink-wrapped Telegram message bubbles (short messages stay compact!)
+//! - Full BiDi/RTL paragraph shaping (`\u{200F}`) for mixed Persian + English messages
+//! - Zero emoji overlap in reaction pills, polls, media cards, and headers
+//! - Bottom-anchored scrollable history (`anchor_bottom()`)
+//! - Crisp circular 40px Telegram send button & flat composer bar
 
 use iced::alignment::Horizontal;
 use iced::widget::{
@@ -17,7 +16,7 @@ use tg_theme::{CustomizationConfig, TelegramPalette, peer_color};
 
 use crate::message::Message;
 use crate::style::{
-    accent_button_style, card_style, icon_button_style, message_bubble_style, panel_style,
+    card_style, circular_accent_button_style, icon_button_style, message_bubble_style, panel_style,
     pill_badge_style, reaction_pill_style, slim_scrollable_style, subtle_chip_button_style,
     telegram_input_style, to_color,
 };
@@ -27,6 +26,25 @@ const QUICK_EMOJIS: &[&str] = &[
     "👍", "❤️", "🔥", "😂", "😍", "🎉", "👏", "🚀", "⚡", "🦀", "🙏", "😎", "🤔", "💯", "✨",
     "😢",
 ];
+
+/// Ensure mixed Persian/Arabic + English text paragraphs flow in natural RTL order.
+fn bidi_text(s: &str) -> String {
+    if !is_text_rtl(s) {
+        return s.to_string();
+    }
+    s.lines()
+        .map(|line| {
+            if line.trim().is_empty() {
+                String::new()
+            } else if is_text_rtl(line) {
+                format!("\u{200F}{line}")
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
 
 #[allow(clippy::too_many_arguments)]
 pub fn chat_view<'a>(
@@ -46,7 +64,6 @@ pub fn chat_view<'a>(
     ghost_mode: bool,
 ) -> Element<'a, Message> {
     let Some(dialog) = dialog else {
-        // Authentic Telegram Desktop empty-state over wallpaper
         let pill = container(
             text(i18n.t("chat.select_prompt"))
                 .size(13)
@@ -88,8 +105,9 @@ pub fn chat_view<'a>(
 
     let title_row = {
         let mut r = row![
-            text(dialog.title.clone())
+            text(bidi_text(&dialog.title))
                 .size(15)
+                .wrapping(text::Wrapping::None)
                 .font(Font {
                     weight: iced::font::Weight::Bold,
                     ..Font::with_name("Vazirmatn")
@@ -116,12 +134,14 @@ pub fn chat_view<'a>(
         title_row,
         text(subtitle_str)
             .size(12)
+            .wrapping(text::Wrapping::None)
             .color(to_color(if dialog.online {
                 palette.accent
             } else {
                 palette.text_secondary
             })),
     ]
+    .align_x(if rtl { Alignment::End } else { Alignment::Start })
     .spacing(1);
 
     let peer_btn = button(
@@ -146,10 +166,10 @@ pub fn chat_view<'a>(
                     .size(11)
                     .color(to_color(palette.accent)),
             ]
-            .spacing(4)
+            .spacing(5)
             .align_y(Alignment::Center),
         )
-        .padding([4, 9])
+        .padding([4, 10])
         .style({
             let bg = palette.accent.with_alpha(0.14);
             move |_| pill_badge_style(bg, 12.0)
@@ -159,22 +179,43 @@ pub fn chat_view<'a>(
 
     action_btns = action_btns
         .push(
-            button(icons::search(18.0, if chat_search_open { palette.accent } else { palette.text_secondary }))
-                .padding(8)
-                .style(icon_button_style(palette, chat_search_open))
-                .on_press(Message::ToggleChatSearch),
+            button(icons::search(
+                18.0,
+                if chat_search_open {
+                    palette.accent
+                } else {
+                    palette.text_secondary
+                },
+            ))
+            .padding(8)
+            .style(icon_button_style(palette, chat_search_open))
+            .on_press(Message::ToggleChatSearch),
         )
         .push(
-            button(icons::bell(18.0, if dialog.muted { palette.text_muted } else { palette.text_secondary }))
-                .padding(8)
-                .style(icon_button_style(palette, dialog.muted))
-                .on_press(Message::ToggleMuteChat(dialog.id)),
+            button(icons::bell(
+                18.0,
+                if dialog.muted {
+                    palette.text_muted
+                } else {
+                    palette.text_secondary
+                },
+            ))
+            .padding(8)
+            .style(icon_button_style(palette, dialog.muted))
+            .on_press(Message::ToggleMuteChat(dialog.id)),
         )
         .push(
-            button(icons::info(18.0, if info_panel_open { palette.accent } else { palette.text_secondary }))
-                .padding(8)
-                .style(icon_button_style(palette, info_panel_open))
-                .on_press(Message::ToggleInfoPanel),
+            button(icons::info(
+                18.0,
+                if info_panel_open {
+                    palette.accent
+                } else {
+                    palette.text_secondary
+                },
+            ))
+            .padding(8)
+            .style(icon_button_style(palette, info_panel_open))
+            .on_press(Message::ToggleInfoPanel),
         );
 
     let header_row = if rtl {
@@ -216,7 +257,7 @@ pub fn chat_view<'a>(
         );
     }
 
-    // Optional Pinned Message Banner (Telegram Desktop classic)
+    // Optional Pinned Message Banner (clean, clipped, RTL-aware)
     if let Some(pinned_preview) = &dialog.pinned_message_preview {
         let pin_stripe = container(Space::new().width(3).height(26)).style({
             let acc = palette.accent;
@@ -224,21 +265,31 @@ pub fn chat_view<'a>(
         });
         let pin_text = column![
             text(i18n.t("chat.pinned_message"))
-                .size(11)
+                .size(11.5)
                 .font(Font {
                     weight: iced::font::Weight::Bold,
                     ..Font::with_name("Vazirmatn")
                 })
                 .color(to_color(palette.accent)),
-            text(pinned_preview.clone())
+            text(bidi_text(pinned_preview))
                 .size(12)
+                .wrapping(text::Wrapping::None)
                 .color(to_color(palette.text_secondary)),
         ]
+        .align_x(if rtl { Alignment::End } else { Alignment::Start })
         .spacing(1);
-        let pin_bar = row![pin_stripe, pin_text]
-            .spacing(10)
-            .align_y(Alignment::Center)
-            .padding([6, 16]);
+        let pin_bar = if rtl {
+            row![
+                Space::new().width(Length::Fill),
+                container(pin_text).clip(true),
+                pin_stripe
+            ]
+        } else {
+            row![pin_stripe, container(pin_text).width(Length::Fill).clip(true)]
+        }
+        .spacing(10)
+        .align_y(Alignment::Center)
+        .padding([7, 16]);
         top_bars = top_bars.push(
             container(pin_bar)
                 .width(Length::Fill)
@@ -246,7 +297,7 @@ pub fn chat_view<'a>(
         );
     }
 
-    // 2. MESSAGE STREAM OVER WALLPAPER CANVAS
+    // 2. MESSAGE STREAM OVER WALLPAPER CANVAS (Anchored cleanly to bottom!)
     let q = chat_search_query.trim().to_lowercase();
     let filtered: Vec<&ChatMessage> = messages
         .iter()
@@ -254,8 +305,8 @@ pub fn chat_view<'a>(
         .collect();
 
     let mut msg_col = Column::new()
-        .spacing(custom.density.message_gap())
-        .padding([14, 22])
+        .spacing(custom.density.message_gap() + 3.0)
+        .padding([16, 20])
         .width(Length::Fill);
 
     if filtered.is_empty() {
@@ -283,14 +334,14 @@ pub fn chat_view<'a>(
                 last_date_label = Some(date_label.clone());
                 let divider = container(
                     text(date_label)
-                        .size(12)
+                        .size(11.5)
                         .font(Font {
                             weight: iced::font::Weight::Bold,
                             ..Font::with_name("Vazirmatn")
                         })
                         .color(to_color(palette.msg_service_text)),
                 )
-                .padding([4, 13])
+                .padding([4, 14])
                 .style({
                     let bg = palette.msg_service_bg;
                     move |_| pill_badge_style(bg, 14.0)
@@ -314,6 +365,7 @@ pub fn chat_view<'a>(
     }
 
     let messages_scroll = scrollable(msg_col)
+        .anchor_bottom()
         .height(Length::Fill)
         .width(Length::Fill)
         .style(slim_scrollable_style(palette));
@@ -347,15 +399,15 @@ pub fn chat_view<'a>(
                     ..Font::with_name("Vazirmatn")
                 })
                 .color(to_color(palette.accent)),
-            text(target.text.replace('\n', " "))
+            text(bidi_text(&target.text.replace('\n', " ")))
                 .size(12)
+                .wrapping(text::Wrapping::None)
                 .color(to_color(palette.text_secondary)),
         ]
         .spacing(1);
         let banner = row![
             stripe,
-            preview,
-            Space::new().width(Length::Fill),
+            container(preview).width(Length::Fill).clip(true),
             button(text("✕").size(13).color(to_color(palette.text_secondary)))
                 .padding([4, 8])
                 .style(icon_button_style(palette, false))
@@ -376,7 +428,7 @@ pub fn chat_view<'a>(
         for &emoji in QUICK_EMOJIS {
             erow = erow.push(
                 button(text(emoji).size(17))
-                    .padding([4, 6])
+                    .padding([4, 7])
                     .style(icon_button_style(palette, false))
                     .on_press(Message::InsertEmoji(emoji.to_string())),
             );
@@ -388,45 +440,65 @@ pub fn chat_view<'a>(
         );
     }
 
-    let attach_btn = button(icons::paperclip(20.0, palette.text_secondary))
-        .padding(9)
-        .style(icon_button_style(palette, false))
-        .on_press(Message::AttachFile);
+    let attach_btn = button(
+        container(icons::paperclip(20.0, palette.text_secondary))
+            .center_x(Length::Fill)
+            .center_y(Length::Fill),
+    )
+    .width(Length::Fixed(38.0))
+    .height(Length::Fixed(38.0))
+    .style(icon_button_style(palette, false))
+    .on_press(Message::AttachFile);
 
     let msg_input = text_input(i18n.t("chat.type_message"), composer_text)
         .on_input(Message::ComposerChanged)
         .on_submit(Message::SendMessage)
-        .padding([10, 14])
+        .padding([10, 16])
         .size(custom.font_size)
         .style(telegram_input_style(palette, 20.0));
 
     let silent_btn = button(
-        text(if silent_send { "🔕" } else { "🔔" }).size(15),
+        container(icons::bell(
+            18.0,
+            if silent_send {
+                palette.warning
+            } else {
+                palette.text_secondary
+            },
+        ))
+        .center_x(Length::Fill)
+        .center_y(Length::Fill),
     )
-    .padding([7, 9])
+    .width(Length::Fixed(38.0))
+    .height(Length::Fixed(38.0))
     .style(icon_button_style(palette, silent_send))
     .on_press(Message::ToggleSilentSend);
 
-    let emoji_btn = button(icons::smile(
-        20.0,
-        if show_emoji_picker {
-            palette.accent
-        } else {
-            palette.text_secondary
-        },
-    ))
-    .padding(9)
+    let emoji_btn = button(
+        container(icons::smile(
+            20.0,
+            if show_emoji_picker {
+                palette.accent
+            } else {
+                palette.text_secondary
+            },
+        ))
+        .center_x(Length::Fill)
+        .center_y(Length::Fill),
+    )
+    .width(Length::Fixed(38.0))
+    .height(Length::Fixed(38.0))
     .style(icon_button_style(palette, show_emoji_picker))
     .on_press(Message::ToggleEmojiPicker);
 
     let send_btn = button(
-        container(icons::paper_plane(18.0, tg_theme::Rgba::rgb(255, 255, 255)))
+        container(icons::paper_plane(17.0, tg_theme::Rgba::rgb(255, 255, 255)))
             .center_x(Length::Fill)
             .center_y(Length::Fill),
     )
     .width(Length::Fixed(40.0))
     .height(Length::Fixed(40.0))
-    .style(accent_button_style(palette))
+    .style(circular_accent_button_style(palette))
     .on_press(Message::SendMessage);
 
     let composer_row = if rtl {
@@ -468,13 +540,24 @@ fn render_message_bubble<'a>(
         palette.msg_in_meta
     };
 
-    let mut content = Column::new().spacing(5);
+    let msg_rtl = is_text_rtl(&msg.text);
+    let has_wide_media = matches!(
+        msg.media,
+        Some(
+            MediaAttachment::Poll { .. }
+                | MediaAttachment::Photo { .. }
+                | MediaAttachment::Document { .. }
+                | MediaAttachment::VoiceNote { .. }
+        )
+    );
+
+    let mut content = Column::new().spacing(6);
 
     // Group sender header (colorful like official Telegram!)
     if !msg.outgoing && matches!(chat_kind, ChatKind::Group | ChatKind::Channel) {
         let sender_col = peer_color(msg.sender_id);
         content = content.push(
-            text(msg.sender_name.clone())
+            text(bidi_text(&msg.sender_name))
                 .size(12.5)
                 .font(Font {
                     weight: iced::font::Weight::Bold,
@@ -497,11 +580,16 @@ fn render_message_bubble<'a>(
     if msg.deleted_in_vault {
         content = content.push(
             container(
-                text(format!("🛡 {}", i18n.t("chat.deleted_saved")))
-                    .size(10.5)
-                    .color(to_color(palette.badge_text)),
+                row![
+                    icons::shield(12.0, tg_theme::Rgba::rgb(255, 255, 255)),
+                    text(i18n.t("chat.deleted_saved"))
+                        .size(10.5)
+                        .color(to_color(palette.badge_text)),
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center),
             )
-            .padding([2, 8])
+            .padding([3, 8])
             .style({
                 let d = palette.danger;
                 move |_| pill_badge_style(d, 8.0)
@@ -509,33 +597,37 @@ fn render_message_bubble<'a>(
         );
     }
 
-    // Reply preview quote bar
+    // Reply preview quote bar (shrink-wrapped cleanly, no Fill stretching!)
     if let Some((r_author, r_text)) = &msg.reply_preview {
         let bar_color = palette.reply_bar;
-        let quote_bg = palette.reply_bar.with_alpha(0.12);
+        let quote_bg = palette.reply_bar.with_alpha(0.14);
+        let short_reply = if r_text.chars().count() > 54 {
+            format!("{}…", r_text.chars().take(54).collect::<String>())
+        } else {
+            r_text.clone()
+        };
         let quote = container(
             row![
-                container(Space::new().width(3).height(26))
+                container(Space::new().width(3).height(28))
                     .style(move |_| pill_badge_style(bar_color, 2.0)),
                 column![
-                    text(r_author.clone())
+                    text(bidi_text(r_author))
                         .size(11.5)
                         .font(Font {
                             weight: iced::font::Weight::Bold,
                             ..Font::with_name("Vazirmatn")
                         })
                         .color(to_color(bar_color)),
-                    text(r_text.clone())
+                    text(bidi_text(&short_reply))
                         .size(11.5)
-                        .color(to_color(text_color.with_alpha(0.82))),
+                        .color(to_color(text_color.with_alpha(0.84))),
                 ]
                 .spacing(1),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
         )
-        .padding([5, 8])
-        .width(Length::Fill)
+        .padding([5, 10])
         .style(move |_| pill_badge_style(quote_bg, 7.0));
         content = content.push(quote);
     }
@@ -545,31 +637,42 @@ fn render_message_bubble<'a>(
         content = content.push(render_media_card(palette, i18n, msg.id, media));
     }
 
-    // Main message text with automatic Persian/RTL alignment detection!
+    // Main message text — leave `text` alignment default so cosmic-text never double-offsets RTL!
     if !msg.text.is_empty() {
-        let msg_rtl = is_text_rtl(&msg.text);
-        content = content.push(
-            text(msg.text.clone())
-                .size(custom.font_size)
-                .align_x(if msg_rtl {
-                    Horizontal::Right
-                } else {
-                    Horizontal::Left
-                })
-                .width(Length::Fill)
-                .color(to_color(text_color)),
-        );
+        let txt_widget = text(bidi_text(&msg.text))
+            .size(custom.font_size)
+            .line_height(1.45)
+            .color(to_color(text_color));
+        if msg_rtl {
+            content = content.push(
+                container(txt_widget)
+                    .width(Length::Shrink)
+                    .align_x(Horizontal::Right),
+            );
+        } else {
+            content = content.push(txt_widget);
+        }
     }
 
-    // Reaction pills row
+    // Reaction pills row — emoji & count separated in a Row so they NEVER overlap!
     if !msg.reactions.is_empty() {
-        let mut r_row = Row::new().spacing(5);
+        let mut r_row = Row::new().spacing(6).align_y(Alignment::Center);
         for r in &msg.reactions {
             r_row = r_row.push(
                 button(
-                    text(format!("{} {}", r.emoji, i18n.fmt_number(r.count))).size(11.5),
+                    row![
+                        text(r.emoji.clone()).size(12.5),
+                        text(i18n.fmt_number(r.count))
+                            .size(11.5)
+                            .font(Font {
+                                weight: iced::font::Weight::Bold,
+                                ..Font::with_name("Vazirmatn")
+                            }),
+                    ]
+                    .spacing(5)
+                    .align_y(Alignment::Center),
                 )
-                .padding([3, 8])
+                .padding([3, 9])
                 .style(reaction_pill_style(palette, r.chosen))
                 .on_press(Message::ToggleReaction(msg.id, r.emoji.clone())),
             );
@@ -577,55 +680,19 @@ fn render_message_bubble<'a>(
         content = content.push(r_row);
     }
 
-    // Footer: views + edited + timestamp + read ticks + compact quick actions
+    // Compact, Telegram-authentic metadata footer (views + edited + time + checkmarks)
+    // Does NOT use Length::Fill so short bubbles stay tight and crisp!
     let mut meta = Row::new().spacing(6).align_y(Alignment::Center);
-
-    // Subtle inline message actions (Reply, React, Edit, Pin, Delete)
-    meta = meta
-        .push(
-            button(text("↩").size(11).color(to_color(meta_color)))
-                .padding([1, 4])
-                .style(icon_button_style(palette, false))
-                .on_press(Message::StartReply(msg.id)),
-        )
-        .push(
-            button(text("❤").size(10).color(to_color(meta_color)))
-                .padding([1, 4])
-                .style(icon_button_style(palette, false))
-                .on_press(Message::ToggleReaction(msg.id, "❤️".into())),
-        );
-    if msg.outgoing {
-        meta = meta.push(
-            button(text("✎").size(11).color(to_color(meta_color)))
-                .padding([1, 4])
-                .style(icon_button_style(palette, false))
-                .on_press(Message::StartEdit(msg.id)),
-        );
-    }
-    meta = meta
-        .push(
-            button(text("📌").size(10).color(to_color(meta_color)))
-                .padding([1, 4])
-                .style(icon_button_style(palette, false))
-                .on_press(Message::PinMessage(msg.id)),
-        )
-        .push(
-            button(text("🗑").size(10).color(to_color(meta_color)))
-                .padding([1, 4])
-                .style(icon_button_style(palette, false))
-                .on_press(Message::DeleteMessage(msg.id)),
-        )
-        .push(Space::new().width(Length::Fill));
 
     if let Some(views) = msg.views {
         meta = meta.push(
-            text(format!("👁 {}", i18n.fmt_number(views)))
+            text(format!("{} views", i18n.fmt_number(views)))
                 .size(10.5)
                 .color(to_color(meta_color)),
         );
     }
     if msg.silent {
-        meta = meta.push(text("🔕").size(10).color(to_color(meta_color)));
+        meta = meta.push(icons::bell(11.0, meta_color));
     }
     if msg.edited {
         meta = meta.push(
@@ -653,7 +720,45 @@ fn render_message_bubble<'a>(
         );
     }
 
-    content = content.push(meta);
+    // Subtle compact quick-action buttons on the left of the footer (small, clean spacing)
+    let mut quick_bar = Row::new().spacing(2).align_y(Alignment::Center);
+    quick_bar = quick_bar
+        .push(
+            button(text("↩").size(11).color(to_color(meta_color)))
+                .padding([2, 5])
+                .style(icon_button_style(palette, false))
+                .on_press(Message::StartReply(msg.id)),
+        )
+        .push(
+            button(text("♥").size(11).color(to_color(meta_color)))
+                .padding([2, 5])
+                .style(icon_button_style(palette, false))
+                .on_press(Message::ToggleReaction(msg.id, "❤️".into())),
+        );
+    if msg.outgoing {
+        quick_bar = quick_bar.push(
+            button(text("✎").size(11).color(to_color(meta_color)))
+                .padding([2, 5])
+                .style(icon_button_style(palette, false))
+                .on_press(Message::StartEdit(msg.id)),
+        );
+    }
+    quick_bar = quick_bar
+        .push(
+            button(icons::pin(11.0, meta_color))
+                .padding([3, 5])
+                .style(icon_button_style(palette, false))
+                .on_press(Message::PinMessage(msg.id)),
+        )
+        .push(
+            button(text("×").size(12).color(to_color(meta_color)))
+                .padding([1, 5])
+                .style(icon_button_style(palette, false))
+                .on_press(Message::DeleteMessage(msg.id)),
+        );
+
+    let footer_row = row![quick_bar, Space::new().width(14), meta].align_y(Alignment::Center);
+    content = content.push(footer_row);
 
     let pad_v = custom.density.bubble_padding_v();
     let bubble_palette = palette.clone();
@@ -661,10 +766,14 @@ fn render_message_bubble<'a>(
     let outgoing = msg.outgoing;
     let deleted = msg.deleted_in_vault;
 
-    let bubble = container(content)
+    let mut bubble = container(content)
         .padding([pad_v, 13])
-        .max_width(540.0)
+        .max_width(470.0)
         .style(move |_| message_bubble_style(&bubble_palette, outgoing, bubble_radius, deleted));
+
+    if has_wide_media {
+        bubble = bubble.width(Length::Fixed(370.0));
+    }
 
     if msg.outgoing {
         row![Space::new().width(Length::Fill), bubble]
@@ -693,29 +802,43 @@ fn render_media_card<'a>(
             height,
             ..
         } => container(
-            column![
-                row![
-                    text("🖼").size(22),
-                    column![
-                        text(caption_hint.clone())
-                            .size(13)
-                            .font(Font {
-                                weight: iced::font::Weight::Bold,
-                                ..Font::with_name("Vazirmatn")
-                            })
-                            .color(to_color(palette.text_primary)),
-                        text(format!("Photo • {}×{}", i18n.fmt_number(width), i18n.fmt_number(height)))
-                            .size(11)
-                            .color(to_color(palette.text_secondary)),
-                    ]
-                    .spacing(2),
+            row![
+                container(
+                    text("IMG")
+                        .size(11)
+                        .font(Font {
+                            weight: iced::font::Weight::Bold,
+                            ..Font::with_name("Vazirmatn")
+                        })
+                        .color(to_color(tg_theme::Rgba::rgb(255, 255, 255)))
+                )
+                .padding([10, 12])
+                .style({
+                    let acc = palette.accent;
+                    move |_| pill_badge_style(acc, 8.0)
+                }),
+                column![
+                    text(caption_hint.clone())
+                        .size(13)
+                        .font(Font {
+                            weight: iced::font::Weight::Bold,
+                            ..Font::with_name("Vazirmatn")
+                        })
+                        .color(to_color(palette.text_primary)),
+                    text(format!(
+                        "Photo • {}×{}",
+                        i18n.fmt_number(width),
+                        i18n.fmt_number(height)
+                    ))
+                    .size(11)
+                    .color(to_color(palette.text_secondary)),
                 ]
-                .spacing(10)
-                .align_y(Alignment::Center),
+                .spacing(2),
             ]
-            .spacing(4),
+            .spacing(12)
+            .align_y(Alignment::Center),
         )
-        .padding([16, 14])
+        .padding([12, 12])
         .width(Length::Fill)
         .style(move |_| card_style(card_bg, card_border, 10.0))
         .into(),
@@ -727,12 +850,20 @@ fn render_media_card<'a>(
             ..
         } => container(
             row![
-                container(text("📄").size(18))
-                    .padding([8, 10])
-                    .style({
-                        let acc = palette.accent;
-                        move |_| pill_badge_style(acc, 20.0)
-                    }),
+                container(
+                    text("FILE")
+                        .size(10)
+                        .font(Font {
+                            weight: iced::font::Weight::Bold,
+                            ..Font::with_name("Vazirmatn")
+                        })
+                        .color(to_color(tg_theme::Rgba::rgb(255, 255, 255)))
+                )
+                .padding([10, 10])
+                .style({
+                    let acc = palette.accent;
+                    move |_| pill_badge_style(acc, 18.0)
+                }),
                 column![
                     text(file_name.clone())
                         .size(13)
@@ -759,10 +890,10 @@ fn render_media_card<'a>(
             duration_secs,
             waveform,
         } => {
-            let mut bars = Row::new().spacing(2).align_y(Alignment::Center);
-            for (idx, &v) in waveform.iter().take(20).enumerate() {
-                let h = (v as f32).clamp(4.0, 24.0);
-                let c = if idx < 8 {
+            let mut bars = Row::new().spacing(3).align_y(Alignment::Center);
+            for (idx, &v) in waveform.iter().take(24).enumerate() {
+                let h = (v as f32).clamp(4.0, 22.0);
+                let c = if idx < 9 {
                     palette.accent
                 } else {
                     palette.text_muted.with_alpha(0.55)
@@ -774,17 +905,29 @@ fn render_media_card<'a>(
             }
             container(
                 row![
-                    container(text("▶").size(13).color(to_color(tg_theme::Rgba::rgb(255, 255, 255))))
-                        .padding([7, 10])
-                        .style({
-                            let acc = palette.accent;
-                            move |_| pill_badge_style(acc, 18.0)
-                        }),
+                    container(
+                        text("▶")
+                            .size(13)
+                            .color(to_color(tg_theme::Rgba::rgb(255, 255, 255)))
+                    )
+                    .width(Length::Fixed(34.0))
+                    .height(Length::Fixed(34.0))
+                    .center_x(Length::Fixed(34.0))
+                    .center_y(Length::Fixed(34.0))
+                    .style({
+                        let acc = palette.accent;
+                        move |_| pill_badge_style(acc, 17.0)
+                    }),
                     column![
                         bars,
-                        text(format!("0:{duration_secs:02} • Voice Message"))
-                            .size(10.5)
-                            .color(to_color(palette.text_secondary)),
+                        text(format!(
+                            "{}:{} • {}",
+                            i18n.fmt_number(0),
+                            i18n.fmt_number(format!("{duration_secs:02}")),
+                            i18n.t("chat.voice_message")
+                        ))
+                        .size(10.5)
+                        .color(to_color(palette.text_secondary)),
                     ]
                     .spacing(4),
                 ]
@@ -799,25 +942,25 @@ fn render_media_card<'a>(
 
         MediaAttachment::Sticker { emoji, pack_name } => container(
             row![
-                text(emoji.clone()).size(40),
+                text(emoji.clone()).size(38),
                 column![
                     text(pack_name.clone())
-                        .size(12)
+                        .size(12.5)
                         .font(Font {
                             weight: iced::font::Weight::Bold,
                             ..Font::with_name("Vazirmatn")
                         })
                         .color(to_color(palette.text_primary)),
-                    text("Animated Sticker")
+                    text("Sticker")
                         .size(10.5)
                         .color(to_color(palette.text_secondary)),
                 ]
                 .spacing(2),
             ]
-            .spacing(10)
+            .spacing(12)
             .align_y(Alignment::Center),
         )
-        .padding([6, 10])
+        .padding([6, 8])
         .into(),
 
         MediaAttachment::Poll {
@@ -825,37 +968,52 @@ fn render_media_card<'a>(
             options,
             total_voters,
         } => {
-            let mut pcol = Column::new().spacing(6).push(
-                text(format!("📊 {question}"))
+            let q_rtl = is_text_rtl(question);
+            let q_widget = container(
+                text(bidi_text(question))
                     .size(13.5)
                     .font(Font {
                         weight: iced::font::Weight::Bold,
                         ..Font::with_name("Vazirmatn")
                     })
                     .color(to_color(palette.text_primary)),
-            );
+            )
+            .width(Length::Fill)
+            .align_x(if q_rtl {
+                Horizontal::Right
+            } else {
+                Horizontal::Left
+            });
+
+            let mut pcol = Column::new().spacing(6).push(q_widget);
             for (idx, opt) in options.iter().enumerate() {
                 let pct = if *total_voters > 0 {
                     (opt.votes * 100) / *total_voters
                 } else {
                     0
                 };
-                let label = format!(
-                    "{} {} ({}%)",
-                    if opt.chosen { "●" } else { "○" },
-                    opt.text,
-                    i18n.fmt_number(pct)
-                );
+                let pct_str = format!("{}%", i18n.fmt_number(pct));
+                let opt_row = row![
+                    text(if opt.chosen { "●" } else { "○" }).size(11),
+                    text(bidi_text(&opt.text)).size(12).width(Length::Fill),
+                    text(pct_str).size(11.5).font(Font {
+                        weight: iced::font::Weight::Bold,
+                        ..Font::with_name("Vazirmatn")
+                    }),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center);
+
                 pcol = pcol.push(
-                    button(text(label).size(12))
+                    button(opt_row)
                         .width(Length::Fill)
-                        .padding([6, 10])
+                        .padding([7, 12])
                         .style(subtle_chip_button_style(palette, opt.chosen))
                         .on_press(Message::VotePoll(msg_id, idx)),
                 );
             }
             pcol = pcol.push(
-                text(format!("{} votes", i18n.fmt_number(total_voters)))
+                text(format!("{} {}", i18n.fmt_number(total_voters), i18n.t("chat.votes")))
                     .size(10.5)
                     .color(to_color(palette.text_secondary)),
             );

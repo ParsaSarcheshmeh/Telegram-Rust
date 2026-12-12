@@ -105,11 +105,30 @@ struct TelegramApp {
     // Transient notification toast
     toast: Option<(String, bool)>,
     next_local_msg_id: i32,
+
+    // Optional built-in E2E visual verification mode (--e2e-capture <dir>)
+    e2e_capture_dir: Option<std::path::PathBuf>,
+    e2e_stage: u8,
+    e2e_waiting_shot: bool,
 }
 
 impl TelegramApp {
     fn boot() -> (Self, Task<Message>) {
-        let store = LocalStore::open_default().ok();
+        let mut e2e_capture_dir: Option<std::path::PathBuf> = None;
+        let args: Vec<String> = std::env::args().collect();
+        if let Some(pos) = args.iter().position(|a| a == "--e2e-capture") {
+            if let Some(dir) = args.get(pos + 1) {
+                let p = std::path::PathBuf::from(dir);
+                let _ = std::fs::create_dir_all(&p);
+                e2e_capture_dir = Some(p);
+            }
+        }
+
+        let store = if e2e_capture_dir.is_some() {
+            None
+        } else {
+            LocalStore::open_default().ok()
+        };
         let settings = store
             .as_ref()
             .map(LocalStore::load_settings)
@@ -174,6 +193,9 @@ impl TelegramApp {
             raw_api_output: String::new(),
             toast: None,
             next_local_msg_id: 10_000,
+            e2e_capture_dir,
+            e2e_stage: 0,
+            e2e_waiting_shot: false,
         };
 
         (app, Task::none())
@@ -198,7 +220,13 @@ impl TelegramApp {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        iced::time::every(Duration::from_millis(90)).map(|_| Message::PollEvents)
+        let poll = iced::time::every(Duration::from_millis(90)).map(|_| Message::PollEvents);
+        if self.e2e_capture_dir.is_some() {
+            let e2e = iced::time::every(Duration::from_millis(450)).map(|_| Message::E2eTick);
+            Subscription::batch([poll, e2e])
+        } else {
+            poll
+        }
     }
 
     fn persist_settings(&self) {
@@ -939,6 +967,89 @@ impl TelegramApp {
                 let _ = self.cmd_tx.send(TelegramCommand::ResolveUsername {
                     username: self.raw_resolve_input.clone(),
                 });
+            }
+
+            Message::E2eTick => {
+                if self.e2e_capture_dir.is_none() || self.e2e_waiting_shot {
+                    return Task::none();
+                }
+                match self.e2e_stage {
+                    0 => {
+                        // Allow initial GPU font atlas & Wayland surface warmup
+                        self.e2e_stage = 1;
+                    }
+                    1 => {
+                        // Send a short test message to verify tight bubble wrapping
+                        self.composer_text = "Hi!".into();
+                        let _ = self.update(Message::SendMessage);
+                        self.e2e_stage = 2;
+                    }
+                    2 => {
+                        // Wait one frame after SendMessage layout swap before taking screenshot
+                        self.e2e_stage = 3;
+                    }
+                    3 => {
+                        self.e2e_waiting_shot = true;
+                        let name = "01_en_tinted.png".to_string();
+                        return iced::window::oldest()
+                            .and_then(iced::window::screenshot)
+                            .map(move |shot| Message::E2eScreenshotSaved(name.clone(), shot));
+                    }
+                    4 => {
+                        let _ = self.update(Message::SelectLanguage(tg_i18n::Language::Persian));
+                        self.e2e_stage = 5;
+                    }
+                    5 => {
+                        self.e2e_waiting_shot = true;
+                        let name = "02_fa_rtl.png".to_string();
+                        return iced::window::oldest()
+                            .and_then(iced::window::screenshot)
+                            .map(move |shot| Message::E2eScreenshotSaved(name.clone(), shot));
+                    }
+                    6 => {
+                        let _ = self.update(Message::SelectLanguage(tg_i18n::Language::English));
+                        let _ = self.update(Message::SelectThemePreset(ThemePreset::DayClassic));
+                        self.info_panel_open = true;
+                        self.e2e_stage = 7;
+                    }
+                    7 => {
+                        self.e2e_waiting_shot = true;
+                        let name = "03_day_classic_info.png".to_string();
+                        return iced::window::oldest()
+                            .and_then(iced::window::screenshot)
+                            .map(move |shot| Message::E2eScreenshotSaved(name.clone(), shot));
+                    }
+                    8 => {
+                        let _ = self.update(Message::SelectThemePreset(ThemePreset::Tinted));
+                        self.info_panel_open = false;
+                        self.settings_open = Some(SettingsTab::Appearance);
+                        self.e2e_stage = 9;
+                    }
+                    9 => {
+                        self.e2e_waiting_shot = true;
+                        let name = "04_settings_appearance.png".to_string();
+                        return iced::window::oldest()
+                            .and_then(iced::window::screenshot)
+                            .map(move |shot| Message::E2eScreenshotSaved(name.clone(), shot));
+                    }
+                    _ => {
+                        return iced::exit();
+                    }
+                }
+            }
+            Message::E2eScreenshotSaved(name, shot) => {
+                if let Some(dir) = &self.e2e_capture_dir {
+                    let path = dir.join(&name);
+                    if let Some(buf) = image::RgbaImage::from_raw(
+                        shot.size.width,
+                        shot.size.height,
+                        shot.rgba.to_vec(),
+                    ) {
+                        let _ = buf.save(&path);
+                    }
+                }
+                self.e2e_waiting_shot = false;
+                self.e2e_stage += 1;
             }
         }
         Task::none()

@@ -1,93 +1,17 @@
-//! Authentic circular Telegram Desktop peer avatars with 7-color gradients & online status dot.
+//! Authentic circular Telegram Desktop peer avatars with full Persian/Arabic/Latin
+//! advanced text shaping and a crisp online status indicator ring.
 
 use iced::alignment::{Horizontal, Vertical};
-use iced::widget::canvas::{self, Canvas, Geometry, Path, Text};
-use iced::{Color, Element, Font, Length, Point, Rectangle, Renderer, Theme};
+use iced::border::Radius;
+use iced::widget::{Space, Stack, container, text};
+use iced::{Background, Border, Color, Element, Font, Length};
 use tg_mtproto::ChatKind;
 use tg_theme::{Rgba, peer_color};
 
 use crate::message::Message;
 use crate::style::to_color;
 
-pub struct AvatarCanvas {
-    pub peer_id: i64,
-    pub initials: String,
-    pub kind: ChatKind,
-    pub online: bool,
-    pub online_dot_color: Rgba,
-    pub ring_bg: Rgba,
-    pub accent: Rgba,
-    pub size: f32,
-}
-
-impl canvas::Program<Message> for AvatarCanvas {
-    type State = ();
-
-    fn draw(
-        &self,
-        _state: &Self::State,
-        renderer: &Renderer,
-        _theme: &Theme,
-        bounds: Rectangle,
-        _cursor: iced::mouse::Cursor,
-    ) -> Vec<Geometry<Renderer>> {
-        let mut frame = canvas::Frame::new(renderer, bounds.size());
-        let center = Point::new(bounds.width * 0.5, bounds.height * 0.5);
-        let radius = bounds.width.min(bounds.height) * 0.5;
-
-        let base = if self.kind == ChatKind::SavedMessages {
-            self.accent
-        } else {
-            peer_color(self.peer_id)
-        };
-        let circle = Path::circle(center, radius);
-        frame.fill(&circle, to_color(base));
-
-        // Subtle top highlight for classic Telegram avatar depth
-        let highlight = Path::circle(
-            Point::new(center.x - radius * 0.18, center.y - radius * 0.22),
-            radius * 0.65,
-        );
-        frame.fill(&highlight, Color::from_rgba(1.0, 1.0, 1.0, 0.10));
-
-        let label = if self.kind == ChatKind::SavedMessages {
-            "★".to_string()
-        } else {
-            self.initials.clone()
-        };
-
-        frame.fill_text(Text {
-            content: label,
-            position: center,
-            color: Color::WHITE,
-            size: iced::Pixels(self.size * 0.37),
-            font: Font {
-                weight: iced::font::Weight::Bold,
-                ..Font::with_name("Vazirmatn")
-            },
-            align_x: Horizontal::Center.into(),
-            align_y: Vertical::Center,
-            ..Default::default()
-        });
-
-        // Live online indicator dot (bottom-right) with ring cutout
-        if self.online && self.kind == ChatKind::Private {
-            let dot_r = (radius * 0.27).clamp(4.0, 7.0);
-            let dot_center = Point::new(
-                center.x + radius * 0.66,
-                center.y + radius * 0.66,
-            );
-            frame.fill(&Path::circle(dot_center, dot_r + 2.0), to_color(self.ring_bg));
-            frame.fill(
-                &Path::circle(dot_center, dot_r),
-                to_color(self.online_dot_color),
-            );
-        }
-
-        vec![frame.into_geometry()]
-    }
-}
-
+#[allow(clippy::too_many_arguments)]
 pub fn avatar_widget<'a>(
     peer_id: i64,
     initials: String,
@@ -98,17 +22,73 @@ pub fn avatar_widget<'a>(
     accent: Rgba,
     size: f32,
 ) -> Element<'a, Message> {
-    Canvas::new(AvatarCanvas {
-        peer_id,
-        initials,
-        kind,
-        online,
-        online_dot_color,
-        ring_bg,
-        accent,
-        size,
-    })
+    let base = if kind == ChatKind::SavedMessages {
+        accent
+    } else {
+        peer_color(peer_id)
+    };
+
+    let label = if kind == ChatKind::SavedMessages {
+        "★".to_string()
+    } else {
+        initials
+    };
+
+    // Do NOT set `.align_x` on `text` directly: iced 0.14/cosmic-text double-offsets
+    // RTL/Persian glyphs when `text::align_x` is combined with container centering.
+    // Centering the shrink-wrapped `text` via the parent `container` works identically for LTR & RTL!
+    let circle = container(
+        text(label)
+            .size((size * 0.36).clamp(12.0, 28.0))
+            .wrapping(text::Wrapping::None)
+            .font(Font {
+                weight: iced::font::Weight::Bold,
+                ..Font::with_name("Vazirmatn")
+            })
+            .color(Color::WHITE),
+    )
     .width(Length::Fixed(size))
     .height(Length::Fixed(size))
-    .into()
+    .center_x(Length::Fixed(size))
+    .center_y(Length::Fixed(size))
+    .clip(true)
+    .style(move |_| container::Style {
+        background: Some(Background::Color(to_color(base))),
+        border: Border {
+            color: Color::from_rgba(1.0, 1.0, 1.0, 0.12),
+            width: 0.75,
+            radius: Radius::from(size * 0.5),
+        },
+        ..Default::default()
+    });
+
+    if online && kind == ChatKind::Private {
+        let dot_size = (size * 0.28).clamp(10.0, 14.0);
+        let dot = container(Space::new().width(dot_size).height(dot_size)).style(move |_| {
+            container::Style {
+                background: Some(Background::Color(to_color(online_dot_color))),
+                border: Border {
+                    color: to_color(ring_bg),
+                    width: 2.0,
+                    radius: Radius::from(dot_size * 0.5),
+                },
+                ..Default::default()
+            }
+        });
+
+        let dot_layer = container(dot)
+            .width(Length::Fixed(size))
+            .height(Length::Fixed(size))
+            .align_x(Horizontal::Right)
+            .align_y(Vertical::Bottom);
+
+        Stack::new()
+            .push(circle)
+            .push(dot_layer)
+            .width(Length::Fixed(size))
+            .height(Length::Fixed(size))
+            .into()
+    } else {
+        circle.into()
+    }
 }

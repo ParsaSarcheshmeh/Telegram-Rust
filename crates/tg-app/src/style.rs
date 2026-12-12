@@ -219,6 +219,28 @@ pub fn accent_button_style(p: &TelegramPalette) -> impl Fn(&Theme, button::Statu
     }
 }
 
+pub fn circular_accent_button_style(
+    p: &TelegramPalette,
+) -> impl Fn(&Theme, button::Status) -> button::Style + 'static {
+    let p = p.clone();
+    move |_theme, status| {
+        let bg = match status {
+            button::Status::Hovered => p.accent_hover,
+            button::Status::Pressed => p.accent.mix(Rgba::rgb(0, 0, 0), 0.12),
+            _ => p.accent,
+        };
+        button::Style {
+            background: Some(Background::Color(to_color(bg))),
+            text_color: Color::WHITE,
+            border: Border {
+                radius: Radius::from(20.0),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+}
+
 pub fn subtle_chip_button_style(
     p: &TelegramPalette,
     selected: bool,

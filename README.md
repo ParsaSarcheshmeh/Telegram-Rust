@@ -55,9 +55,10 @@
 cargo run --release
 ```
 
-### Run All Tests
+### Run All Tests & Visual GPU E2E Verification
 ```bash
 cargo test --workspace
+./target/release/telegram-rust --e2e-capture ./e2e-screenshots
 ```
 
 ### Connect to Your Real Telegram Account (MTProto 2.0)

@@ -119,4 +119,8 @@ pub enum Message {
     InvokeRawPing,
     InvokeRawGetConfig,
     InvokeRawResolve,
+
+    // Built-in GPU E2E visual verification runner (--e2e-capture <dir>)
+    E2eTick,
+    E2eScreenshotSaved(String, iced::window::Screenshot),
 }
