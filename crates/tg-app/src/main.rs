@@ -17,12 +17,13 @@ mod views;
 mod widgets;
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use iced::widget::{Row, Stack, button, container, qr_code, row, text};
-use iced::{Alignment, Element, Font, Length, Subscription, Task, Theme};
+use iced::{Alignment, Element, Font, Length, Point, Size, Subscription, Task, Theme};
 use tg_i18n::I18n;
 use tg_mtproto::session::FileSession;
 use tg_mtproto::{
@@ -35,10 +36,15 @@ use tg_storage::{AppSettings, LocalStore, VaultEntry};
 use tg_theme::{FolderLayout, Rgba, ThemePreset};
 use tokio::sync::mpsc;
 
-use crate::message::{InfoMediaTab, Message, SettingsTab};
+use crate::message::{ContextMenuTarget, InfoMediaTab, Message, PickerTab, SettingsTab};
 use crate::style::{iced_theme_from_palette, pill_badge_style, to_color};
 use crate::views::auth::SignInMethod;
-use crate::views::{auth, chat, info_panel, modals, rail, sidebar};
+use crate::views::{auth, chat, context_menu, info_panel, modals, rail, sidebar};
+use crate::widgets::media_player::{
+    AnimatedMediaCache, BUILTIN_GIFS, BUILTIN_STICKERS, extract_video_animation_ffmpeg,
+    materialize_builtin,
+};
+use crate::widgets::reactions::{ReactionBurst, reaction_burst_overlay};
 
 const VAZIRMATN_REGULAR: &[u8] = include_bytes!("../../../assets/fonts/Vazirmatn-Regular.ttf");
 const VAZIRMATN_BOLD: &[u8] = include_bytes!("../../../assets/fonts/Vazirmatn-Bold.ttf");
@@ -64,6 +70,14 @@ fn main() -> iced::Result {
         .window(desktop::window_settings())
         .antialiasing(true)
         .run()
+}
+
+#[derive(Debug, Clone)]
+struct LightboxState {
+    key: String,
+    title: String,
+    caption: String,
+    is_animated: bool,
 }
 
 struct TelegramApp {
@@ -103,12 +117,27 @@ struct TelegramApp {
     settings_open: Option<SettingsTab>,
     vault_open: bool,
 
-    // Composer state
+    // Composer & Media Picker state
     composer_text: String,
     reply_to_id: Option<i32>,
     editing_msg_id: Option<i32>,
     silent_send: bool,
     show_emoji_picker: bool,
+    picker_tab: PickerTab,
+
+    // GIF / WebP Sticker Decoder Cache + 60fps GPU Reaction Animations
+    media_cache: AnimatedMediaCache,
+    anim_started_at: Instant,
+    anim_now: Instant,
+    reaction_bursts: Vec<ReactionBurst>,
+
+    // Floating Right-Click Context Menus, Forward Picker & Full-Screen Lightbox
+    cursor_pos: Point,
+    window_size: Size,
+    context_menu: Option<(ContextMenuTarget, Point)>,
+    forward_modal_msg_id: Option<i32>,
+    forward_search_query: String,
+    lightbox: Option<LightboxState>,
 
     // Auth / Customization / Raw API input buffers
     login_code: String,
@@ -252,6 +281,17 @@ impl TelegramApp {
             editing_msg_id: None,
             silent_send: false,
             show_emoji_picker: false,
+            picker_tab: PickerTab::Emoji,
+            media_cache: AnimatedMediaCache::new(),
+            anim_started_at: Instant::now(),
+            anim_now: Instant::now(),
+            reaction_bursts: Vec::new(),
+            cursor_pos: Point::new(560.0, 420.0),
+            window_size: Size::new(1280.0, 820.0),
+            context_menu: None,
+            forward_modal_msg_id: None,
+            forward_search_query: String::new(),
+            lightbox: None,
             login_code: String::new(),
             password_2fa: String::new(),
             qr_data: None,
@@ -294,7 +334,26 @@ impl TelegramApp {
     fn subscription(&self) -> Subscription<Message> {
         let mut subs = vec![
             iced::time::every(Duration::from_millis(90)).map(|_| Message::PollEvents),
+            iced::event::listen_with(|event, _status, _id| match event {
+                iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
+                    Some(Message::CursorMoved(position))
+                }
+                iced::Event::Window(iced::window::Event::Resized(size)) => {
+                    Some(Message::WindowResized(size))
+                }
+                _ => None,
+            }),
         ];
+
+        // 60fps tick ONLY while GPU reaction particle bursts are active;
+        // ~15fps tick ONLY while an animated GIF/video sticker is visible on screen;
+        // 0% idle CPU/GPU when nothing is animating!
+        if !self.reaction_bursts.is_empty() {
+            subs.push(iced::time::every(Duration::from_millis(16)).map(|_| Message::AnimTick));
+        } else if self.has_visible_animation() {
+            subs.push(iced::time::every(Duration::from_millis(65)).map(|_| Message::AnimTick));
+        }
+
         if matches!(self.auth_stage, AuthStage::AwaitingQr { .. }) {
             subs.push(iced::time::every(Duration::from_millis(2500)).map(|_| Message::QrPollTick));
         }
@@ -302,6 +361,70 @@ impl TelegramApp {
             subs.push(iced::time::every(Duration::from_millis(450)).map(|_| Message::E2eTick));
         }
         Subscription::batch(subs)
+    }
+
+    fn has_visible_animation(&self) -> bool {
+        if !self.is_in_main_shell() {
+            return false;
+        }
+        if self.show_emoji_picker && self.picker_tab == PickerTab::Gifs {
+            return true;
+        }
+        if self.lightbox.as_ref().is_some_and(|l| l.is_animated) {
+            return true;
+        }
+        if let Some(chat_id) = self.selected_chat_id {
+            if let Some(msgs) = self.histories.get(&chat_id) {
+                let keys: Vec<String> = msgs
+                    .iter()
+                    .filter_map(|m| match &m.media {
+                        Some(MediaAttachment::Animation { local_path: Some(p), .. })
+                        | Some(MediaAttachment::Sticker { local_path: Some(p), .. }) => {
+                            Some(p.to_string_lossy().to_string())
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                if self
+                    .media_cache
+                    .has_any_animated_for_keys(keys.iter().map(String::as_str))
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn media_cache_dir(&self) -> PathBuf {
+        self.store
+            .as_ref()
+            .map(LocalStore::media_cache_dir)
+            .unwrap_or_else(|| LocalStore::default_data_dir().join("media_cache"))
+    }
+
+    fn ensure_media_decoded(&mut self, path: &std::path::Path) -> Task<Message> {
+        let key = path.to_string_lossy().to_string();
+        if key.starts_with("builtin:") {
+            return Task::none();
+        }
+        let needs_ffmpeg = self.media_cache.ensure_loaded_path(path);
+        if needs_ffmpeg && self.media_cache.mark_pending_video(&key) {
+            let p = path.to_path_buf();
+            let frames_root = self.media_cache_dir().join("frames");
+            let k = key.clone();
+            return Task::perform(
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        extract_video_animation_ffmpeg(&p, &frames_root)
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(format!("join error: {e}")))
+                },
+                move |res| Message::VideoFramesDecoded(k.clone(), res),
+            );
+        }
+        Task::none()
     }
 
     fn persist_settings(&self) {
@@ -364,13 +487,193 @@ impl TelegramApp {
                         drained.push(evt);
                     }
                 }
+                let mut tasks = Vec::new();
                 for evt in drained {
-                    self.handle_mtproto_event(evt);
+                    let t = self.handle_mtproto_event(evt);
+                    tasks.push(t);
+                }
+                if !tasks.is_empty() {
+                    return Task::batch(tasks);
                 }
             }
             Message::QrPollTick => {
                 if matches!(self.auth_stage, AuthStage::AwaitingQr { .. }) {
                     let _ = self.cmd_tx.send(TelegramCommand::PollQrLogin);
+                }
+            }
+            Message::AnimTick => {
+                let now = Instant::now();
+                self.anim_now = now;
+                self.reaction_bursts.retain(|b| !b.is_finished(now));
+            }
+            Message::CursorMoved(pos) => {
+                self.cursor_pos = pos;
+            }
+            Message::WindowResized(size) => {
+                self.window_size = size;
+            }
+            Message::VideoFramesDecoded(key, res) => match res {
+                Ok(anim) => self.media_cache.insert(key, anim),
+                Err(_) => self.media_cache.mark_failed(&key),
+            },
+
+            // Right-Click Context Menus, Forward Picker & Media Lightbox
+            Message::OpenMessageContextMenu(msg_id) => {
+                self.context_menu = Some((ContextMenuTarget::Message(msg_id), self.cursor_pos));
+            }
+            Message::OpenChatContextMenu(chat_id) => {
+                self.context_menu = Some((ContextMenuTarget::Chat(chat_id), self.cursor_pos));
+            }
+            Message::CloseContextMenu => {
+                self.context_menu = None;
+            }
+            Message::CopyMessageText(msg_id) => {
+                self.context_menu = None;
+                if let Some(chat_id) = self.selected_chat_id {
+                    if let Some(text) = self
+                        .histories
+                        .get(&chat_id)
+                        .and_then(|l| l.iter().find(|m| m.id == msg_id))
+                        .map(|m| m.text.clone())
+                    {
+                        self.show_toast(self.i18n.t("chat.copied").to_string(), false);
+                        return iced::clipboard::write(text);
+                    }
+                }
+            }
+            Message::UnpinMessage(msg_id) => {
+                self.context_menu = None;
+                if let Some(chat_id) = self.selected_chat_id {
+                    if let Some(list) = self.histories.get_mut(&chat_id) {
+                        if let Some(m) = list.iter_mut().find(|m| m.id == msg_id) {
+                            m.pinned = false;
+                        }
+                    }
+                    if let Some(d) = self.dialogs.iter_mut().find(|d| d.id == chat_id) {
+                        d.pinned_message_preview = None;
+                    }
+                    if self.is_live() {
+                        let _ = self.cmd_tx.send(TelegramCommand::UnpinMessage {
+                            chat_id,
+                            message_id: msg_id,
+                        });
+                    }
+                }
+            }
+            Message::OpenForwardModal(msg_id) => {
+                self.context_menu = None;
+                self.forward_modal_msg_id = Some(msg_id);
+                self.forward_search_query.clear();
+            }
+            Message::CloseForwardModal => {
+                self.forward_modal_msg_id = None;
+                self.forward_search_query.clear();
+            }
+            Message::ForwardSearchChanged(q) => {
+                self.forward_search_query = q;
+            }
+            Message::ForwardToChat(target_chat_id) => {
+                if let (Some(src_chat_id), Some(msg_id)) =
+                    (self.selected_chat_id, self.forward_modal_msg_id.take())
+                {
+                    if self.is_live() {
+                        let _ = self.cmd_tx.send(TelegramCommand::ForwardMessage {
+                            from_chat_id: src_chat_id,
+                            message_id: msg_id,
+                            to_chat_id: target_chat_id,
+                        });
+                    } else if let Some(orig) = self
+                        .histories
+                        .get(&src_chat_id)
+                        .and_then(|l| l.iter().find(|m| m.id == msg_id))
+                        .cloned()
+                    {
+                        let new_id = self.next_local_msg_id;
+                        self.next_local_msg_id += 1;
+                        let now = Utc::now().timestamp();
+                        let fwd_msg = ChatMessage {
+                            id: new_id,
+                            chat_id: target_chat_id,
+                            sender_id: self.me.id,
+                            sender_name: self.me.display_name.clone(),
+                            outgoing: true,
+                            text: orig.text.clone(),
+                            timestamp: now,
+                            edited: false,
+                            read: true,
+                            pinned: false,
+                            silent: false,
+                            views: None,
+                            reply_to_id: None,
+                            reply_preview: None,
+                            forwarded_from: Some(orig.sender_name),
+                            media: orig.media,
+                            reactions: vec![],
+                            deleted_in_vault: false,
+                        };
+                        self.histories.entry(target_chat_id).or_default().push(fwd_msg);
+                        if let Some(d) = self.dialogs.iter_mut().find(|d| d.id == target_chat_id) {
+                            d.last_message_preview = if orig.text.is_empty() {
+                                "Forwarded media".into()
+                            } else {
+                                orig.text
+                            };
+                            d.last_message_time = now;
+                            d.last_message_outgoing = true;
+                        }
+                        self.show_toast("Message forwarded!", false);
+                    }
+                }
+                self.forward_search_query.clear();
+            }
+            Message::ToggleMarkUnread(chat_id) => {
+                self.context_menu = None;
+                if let Some(d) = self.dialogs.iter_mut().find(|d| d.id == chat_id) {
+                    if d.unread_count > 0 {
+                        d.unread_count = 0;
+                        if self.is_live() {
+                            let _ = self.cmd_tx.send(TelegramCommand::MarkRead {
+                                chat_id,
+                                ghost_mode: self.settings.privacy.ghost_mode,
+                            });
+                        }
+                    } else {
+                        d.unread_count = 1;
+                    }
+                }
+            }
+            Message::InspectChatInfo(chat_id) => {
+                self.context_menu = None;
+                self.info_panel_open = true;
+                if self.selected_chat_id != Some(chat_id) {
+                    return self.update(Message::SelectChat(chat_id));
+                }
+            }
+            Message::OpenLightbox {
+                key,
+                title,
+                caption,
+                is_animated,
+            } => {
+                self.context_menu = None;
+                self.lightbox = Some(LightboxState {
+                    key,
+                    title,
+                    caption,
+                    is_animated,
+                });
+            }
+            Message::CloseLightbox => {
+                self.lightbox = None;
+            }
+            Message::PlayVoiceNote(path) => {
+                if path.exists() {
+                    let _ = std::process::Command::new("ffplay")
+                        .args(["-nodisp", "-autoexit", "-loglevel", "quiet"])
+                        .arg(&path)
+                        .spawn();
+                } else {
+                    self.show_toast("Voice note is still downloading...", false);
                 }
             }
 
@@ -603,7 +906,120 @@ impl TelegramApp {
             }
             Message::ToggleSilentSend => self.silent_send = !self.silent_send,
             Message::ToggleEmojiPicker => self.show_emoji_picker = !self.show_emoji_picker,
+            Message::SelectPickerTab(tab) => self.picker_tab = tab,
             Message::InsertEmoji(emoji) => self.composer_text.push_str(&emoji),
+            Message::SendBuiltinSticker(sticker_id) => {
+                self.show_emoji_picker = false;
+                if let (Some(chat_id), Some(asset)) = (
+                    self.selected_chat_id,
+                    BUILTIN_STICKERS.iter().find(|s| s.id == sticker_id),
+                ) {
+                    if self.is_live() {
+                        let path = materialize_builtin(&self.media_cache_dir(), asset);
+                        let _ = self.cmd_tx.send(TelegramCommand::SendFile {
+                            chat_id,
+                            path,
+                            caption: String::new(),
+                            silent: self.silent_send,
+                        });
+                    } else {
+                        let id = self.next_local_msg_id;
+                        self.next_local_msg_id += 1;
+                        let now = Utc::now().timestamp();
+                        let msg = ChatMessage {
+                            id,
+                            chat_id,
+                            sender_id: self.me.id,
+                            sender_name: self.me.display_name.clone(),
+                            outgoing: true,
+                            text: String::new(),
+                            timestamp: now,
+                            edited: false,
+                            read: true,
+                            pinned: false,
+                            silent: self.silent_send,
+                            views: None,
+                            reply_to_id: None,
+                            reply_preview: None,
+                            forwarded_from: None,
+                            media: Some(MediaAttachment::Sticker {
+                                emoji: asset.emoji.to_string(),
+                                pack_name: asset.label.to_string(),
+                                mime: "image/webp".into(),
+                                local_path: Some(PathBuf::from(format!(
+                                    "builtin:sticker:{}",
+                                    asset.id
+                                ))),
+                            }),
+                            reactions: vec![],
+                            deleted_in_vault: false,
+                        };
+                        self.histories.entry(chat_id).or_default().push(msg);
+                        if let Some(d) = self.dialogs.iter_mut().find(|d| d.id == chat_id) {
+                            d.last_message_preview = format!("{} Sticker", asset.emoji);
+                            d.last_message_time = now;
+                            d.last_message_outgoing = true;
+                        }
+                    }
+                }
+            }
+            Message::SendBuiltinGif(gif_id) => {
+                self.show_emoji_picker = false;
+                if let (Some(chat_id), Some(asset)) = (
+                    self.selected_chat_id,
+                    BUILTIN_GIFS.iter().find(|g| g.id == gif_id),
+                ) {
+                    if self.is_live() {
+                        let path = materialize_builtin(&self.media_cache_dir(), asset);
+                        let _ = self.cmd_tx.send(TelegramCommand::SendFile {
+                            chat_id,
+                            path,
+                            caption: String::new(),
+                            silent: self.silent_send,
+                        });
+                    } else {
+                        let id = self.next_local_msg_id;
+                        self.next_local_msg_id += 1;
+                        let now = Utc::now().timestamp();
+                        let msg = ChatMessage {
+                            id,
+                            chat_id,
+                            sender_id: self.me.id,
+                            sender_name: self.me.display_name.clone(),
+                            outgoing: true,
+                            text: String::new(),
+                            timestamp: now,
+                            edited: false,
+                            read: true,
+                            pinned: false,
+                            silent: self.silent_send,
+                            views: None,
+                            reply_to_id: None,
+                            reply_preview: None,
+                            forwarded_from: None,
+                            media: Some(MediaAttachment::Animation {
+                                file_name: format!("{}.gif", asset.id),
+                                width: 240,
+                                height: 160,
+                                duration_secs: 2,
+                                mime: "image/gif".into(),
+                                local_path: Some(PathBuf::from(format!(
+                                    "builtin:gif:{}",
+                                    asset.id
+                                ))),
+                            }),
+                            reactions: vec![],
+                            deleted_in_vault: false,
+                        };
+                        self.histories.entry(chat_id).or_default().push(msg);
+                        if let Some(d) = self.dialogs.iter_mut().find(|d| d.id == chat_id) {
+                            d.last_message_preview = "GIF".into();
+                            d.last_message_time = now;
+                            d.last_message_outgoing = true;
+                        }
+                    }
+                }
+            }
             Message::AttachFile => {
                 if let Some(chat_id) = self.selected_chat_id {
                     if let Some(path) = rfd::FileDialog::new().pick_file() {
@@ -666,6 +1082,7 @@ impl TelegramApp {
                 }
             }
             Message::StartReply(msg_id) => {
+                self.context_menu = None;
                 self.editing_msg_id = None;
                 self.reply_to_id = Some(msg_id);
             }
@@ -674,6 +1091,7 @@ impl TelegramApp {
                 self.editing_msg_id = None;
             }
             Message::StartEdit(msg_id) => {
+                self.context_menu = None;
                 if let Some(chat_id) = self.selected_chat_id {
                     if let Some(m) = self
                         .histories
@@ -687,6 +1105,7 @@ impl TelegramApp {
                 }
             }
             Message::DeleteMessage(msg_id) => {
+                self.context_menu = None;
                 if let Some(chat_id) = self.selected_chat_id {
                     let chat_title = self.chat_title(chat_id);
                     let mut vault_capture: Option<(i32, String, String)> = None;
@@ -718,12 +1137,19 @@ impl TelegramApp {
                 }
             }
             Message::PinMessage(msg_id) => {
+                self.context_menu = None;
                 if let Some(chat_id) = self.selected_chat_id {
-                    let preview = self
-                        .histories
-                        .get(&chat_id)
-                        .and_then(|l| l.iter().find(|m| m.id == msg_id))
-                        .map(|m| m.text.clone());
+                    let mut preview = None;
+                    if let Some(list) = self.histories.get_mut(&chat_id) {
+                        if let Some(m) = list.iter_mut().find(|m| m.id == msg_id) {
+                            m.pinned = true;
+                            preview = Some(if m.text.is_empty() {
+                                "Pinned Media".to_string()
+                            } else {
+                                m.text.clone()
+                            });
+                        }
+                    }
                     if let (Some(p), Some(d)) =
                         (preview, self.dialogs.iter_mut().find(|d| d.id == chat_id))
                     {
@@ -738,6 +1164,8 @@ impl TelegramApp {
                 }
             }
             Message::ToggleReaction(msg_id, emoji) => {
+                self.context_menu = None;
+                let mut spawned_chosen = false;
                 if let Some(chat_id) = self.selected_chat_id {
                     if let Some(list) = self.histories.get_mut(&chat_id) {
                         if let Some(m) = list.iter_mut().find(|m| m.id == msg_id) {
@@ -748,6 +1176,7 @@ impl TelegramApp {
                                 } else {
                                     r.chosen = true;
                                     r.count += 1;
+                                    spawned_chosen = true;
                                 }
                             } else {
                                 m.reactions.push(ReactionCount {
@@ -755,9 +1184,19 @@ impl TelegramApp {
                                     count: 1,
                                     chosen: true,
                                 });
+                                spawned_chosen = true;
                             }
                             m.reactions.retain(|r| r.count > 0);
                         }
+                    }
+                    if spawned_chosen {
+                        let accent = to_color(self.settings.customization.resolved_palette().accent);
+                        self.anim_now = Instant::now();
+                        self.reaction_bursts.push(ReactionBurst::spawn(
+                            self.cursor_pos,
+                            emoji.clone(),
+                            accent,
+                        ));
                     }
                     if self.is_live() {
                         let _ = self.cmd_tx.send(TelegramCommand::SendReaction {
@@ -797,18 +1236,43 @@ impl TelegramApp {
                 }
             }
             Message::ToggleMuteChat(chat_id) => {
+                self.context_menu = None;
+                let mut now_muted = None;
                 if let Some(d) = self.dialogs.iter_mut().find(|d| d.id == chat_id) {
                     d.muted = !d.muted;
+                    now_muted = Some(d.muted);
+                }
+                if let (true, Some(muted)) = (self.is_live(), now_muted) {
+                    let _ = self
+                        .cmd_tx
+                        .send(TelegramCommand::ToggleMuteDialog { chat_id, muted });
                 }
             }
             Message::TogglePinChat(chat_id) => {
+                self.context_menu = None;
+                let mut now_pinned = None;
                 if let Some(d) = self.dialogs.iter_mut().find(|d| d.id == chat_id) {
                     d.pinned = !d.pinned;
+                    now_pinned = Some(d.pinned);
+                }
+                if let (true, Some(pinned)) = (self.is_live(), now_pinned) {
+                    let _ = self
+                        .cmd_tx
+                        .send(TelegramCommand::TogglePinDialog { chat_id, pinned });
                 }
             }
             Message::ToggleArchiveChat(chat_id) => {
+                self.context_menu = None;
+                let mut now_archived = None;
                 if let Some(d) = self.dialogs.iter_mut().find(|d| d.id == chat_id) {
                     d.archived = !d.archived;
+                    now_archived = Some(d.archived);
+                }
+                if let (true, Some(archived)) = (self.is_live(), now_archived) {
+                    let _ = self.cmd_tx.send(TelegramCommand::ToggleArchiveDialog {
+                        chat_id,
+                        archived,
+                    });
                 }
             }
             Message::CreateNewGroup => {
@@ -1224,7 +1688,7 @@ impl TelegramApp {
                         self.e2e_stage = 1;
                     }
                     1 => {
-                        // Capture the live Sign-In screen (default boot experience!)
+                        // 00: Live Sign-In screen
                         self.e2e_waiting_shot = true;
                         let name = "00_signin_screen.png".to_string();
                         return iced::window::oldest()
@@ -1232,45 +1696,72 @@ impl TelegramApp {
                             .map(move |shot| Message::E2eScreenshotSaved(name.clone(), shot));
                     }
                     2 => {
-                        // Switch into Demo sandbox to verify full chat layout, Persian RTL, Day Classic, and Settings
+                        // Switch into Demo sandbox in Persian RTL — shows live animated GIF + borderless WebP sticker!
                         let _ = self.update(Message::SwitchToDemoMode);
-                        self.composer_text = "Hi!".into();
-                        let _ = self.update(Message::SendMessage);
+                        let _ = self.update(Message::SelectLanguage(tg_i18n::Language::Persian));
                         self.e2e_stage = 3;
                     }
                     3 => {
-                        let _ = self.update(Message::SelectLanguage(tg_i18n::Language::Persian));
-                        self.e2e_stage = 4;
-                    }
-                    4 => {
                         self.e2e_waiting_shot = true;
-                        let name = "02_fa_rtl.png".to_string();
+                        let name = "01_fa_rtl_gifs_stickers.png".to_string();
                         return iced::window::oldest()
                             .and_then(iced::window::screenshot)
                             .map(move |shot| Message::E2eScreenshotSaved(name.clone(), shot));
                     }
+                    4 => {
+                        // Open Right-Click Message Context Menu + Tabbed GIFs Picker!
+                        self.show_emoji_picker = true;
+                        self.picker_tab = PickerTab::Gifs;
+                        self.cursor_pos = Point::new(420.0, 260.0);
+                        self.context_menu = Some((ContextMenuTarget::Message(205), self.cursor_pos));
+                        self.e2e_stage = 5;
+                    }
                     5 => {
+                        self.e2e_waiting_shot = true;
+                        let name = "02_context_menu_and_gif_picker.png".to_string();
+                        return iced::window::oldest()
+                            .and_then(iced::window::screenshot)
+                            .map(move |shot| Message::E2eScreenshotSaved(name.clone(), shot));
+                    }
+                    6 => {
+                        // Trigger GPU Reaction Burst animation + Chat/Channel Right-Click Menu (Pin to Top, Mute, Archive)
+                        self.show_emoji_picker = true;
+                        self.picker_tab = PickerTab::Stickers;
+                        let accent = to_color(self.settings.customization.resolved_palette().accent);
+                        self.anim_now = Instant::now();
+                        let mut burst = ReactionBurst::spawn(
+                            Point::new(560.0, 410.0),
+                            "🔥".into(),
+                            accent,
+                        );
+                        // Position burst at ~30% progress so confetti particles & floating emoji are vividly visible!
+                        burst.started_at = Instant::now() - Duration::from_millis(210);
+                        self.reaction_bursts = vec![burst];
+                        self.context_menu = Some((
+                            ContextMenuTarget::Chat(3),
+                            Point::new(920.0, 250.0),
+                        ));
+                        self.e2e_stage = 7;
+                    }
+                    7 => {
+                        self.e2e_waiting_shot = true;
+                        let name = "03_reaction_burst_and_chat_menu.png".to_string();
+                        return iced::window::oldest()
+                            .and_then(iced::window::screenshot)
+                            .map(move |shot| Message::E2eScreenshotSaved(name.clone(), shot));
+                    }
+                    8 => {
+                        self.context_menu = None;
+                        self.reaction_bursts.clear();
+                        self.show_emoji_picker = false;
                         let _ = self.update(Message::SelectLanguage(tg_i18n::Language::English));
                         let _ = self.update(Message::SelectThemePreset(ThemePreset::DayClassic));
                         self.info_panel_open = true;
-                        self.e2e_stage = 6;
+                        self.e2e_stage = 9;
                     }
-                    6 => {
+                    9 => {
                         self.e2e_waiting_shot = true;
-                        let name = "03_day_classic_info.png".to_string();
-                        return iced::window::oldest()
-                            .and_then(iced::window::screenshot)
-                            .map(move |shot| Message::E2eScreenshotSaved(name.clone(), shot));
-                    }
-                    7 => {
-                        let _ = self.update(Message::SelectThemePreset(ThemePreset::Tinted));
-                        self.info_panel_open = false;
-                        self.settings_open = Some(SettingsTab::Appearance);
-                        self.e2e_stage = 8;
-                    }
-                    8 => {
-                        self.e2e_waiting_shot = true;
-                        let name = "04_settings_appearance.png".to_string();
+                        let name = "04_day_classic_info.png".to_string();
                         return iced::window::oldest()
                             .and_then(iced::window::screenshot)
                             .map(move |shot| Message::E2eScreenshotSaved(name.clone(), shot));
@@ -1298,7 +1789,7 @@ impl TelegramApp {
         Task::none()
     }
 
-    fn handle_mtproto_event(&mut self, event: TelegramEvent) {
+    fn handle_mtproto_event(&mut self, event: TelegramEvent) -> Task<Message> {
         match event {
             TelegramEvent::AuthStageChanged(stage) => {
                 if let AuthStage::AwaitingQr { ref login_url, .. } = stage {
@@ -1366,6 +1857,16 @@ impl TelegramApp {
                 } else {
                     self.chats_with_more.remove(&chat_id);
                 }
+                let mut decode_tasks = Vec::new();
+                for m in &messages {
+                    if let Some(p) = match &m.media {
+                        Some(MediaAttachment::Animation { local_path: Some(p), .. })
+                        | Some(MediaAttachment::Sticker { local_path: Some(p), .. }) => Some(p.clone()),
+                        _ => None,
+                    } {
+                        decode_tasks.push(self.ensure_media_decoded(&p));
+                    }
+                }
                 if append_older {
                     let entry = self.histories.entry(chat_id).or_default();
                     let mut combined = messages;
@@ -1373,6 +1874,9 @@ impl TelegramApp {
                     *entry = combined;
                 } else {
                     self.histories.insert(chat_id, messages);
+                }
+                if !decode_tasks.is_empty() {
+                    return Task::batch(decode_tasks);
                 }
             }
             TelegramEvent::AvatarDownloaded { chat_id, path } => {
@@ -1385,18 +1889,33 @@ impl TelegramApp {
                 message_id,
                 path,
             } => {
+                let mut should_decode = false;
                 if let Some(list) = self.histories.get_mut(&chat_id) {
                     if let Some(m) = list.iter_mut().find(|m| m.id == message_id) {
                         match m.media.as_mut() {
                             Some(MediaAttachment::Photo { local_path, .. }) => {
-                                *local_path = Some(path);
+                                *local_path = Some(path.clone());
+                            }
+                            Some(MediaAttachment::Animation { local_path, .. }) => {
+                                *local_path = Some(path.clone());
+                                should_decode = true;
+                            }
+                            Some(MediaAttachment::Sticker { local_path, .. }) => {
+                                *local_path = Some(path.clone());
+                                should_decode = true;
+                            }
+                            Some(MediaAttachment::VoiceNote { local_path, .. }) => {
+                                *local_path = Some(path.clone());
                             }
                             Some(MediaAttachment::Document { local_path, .. }) => {
-                                *local_path = Some(path);
+                                *local_path = Some(path.clone());
                             }
                             _ => {}
                         }
                     }
+                }
+                if should_decode {
+                    return self.ensure_media_decoded(&path);
                 }
             }
             TelegramEvent::MessageIncoming(msg) => {
@@ -1495,6 +2014,7 @@ impl TelegramApp {
                 self.show_toast(message, is_error);
             }
         }
+        Task::none()
     }
 
     fn chat_title(&self, chat_id: i64) -> String {
@@ -1611,6 +2131,11 @@ impl TelegramApp {
                 self.settings.customization.show_chat_avatars,
             );
 
+            let anim_elapsed_ms = self
+                .anim_now
+                .saturating_duration_since(self.anim_started_at)
+                .as_millis() as u64;
+
             let chat_pane = chat::chat_view(
                 &palette,
                 &self.settings.customization,
@@ -1624,6 +2149,9 @@ impl TelegramApp {
                 edit_target,
                 self.silent_send,
                 self.show_emoji_picker,
+                self.picker_tab,
+                &self.media_cache,
+                anim_elapsed_ms,
                 self.chat_search_open,
                 &self.chat_search_query,
                 self.info_panel_open,
@@ -1733,6 +2261,64 @@ impl TelegramApp {
             ));
         }
 
+        if self.forward_modal_msg_id.is_some() {
+            layers = layers.push(modals::forward_modal(
+                &palette,
+                &self.i18n,
+                &self.dialogs,
+                &self.forward_search_query,
+            ));
+        }
+
+        if let Some(lb) = &self.lightbox {
+            let anim_elapsed_ms = self
+                .anim_now
+                .saturating_duration_since(self.anim_started_at)
+                .as_millis() as u64;
+            let handle = self
+                .media_cache
+                .frame_for(&lb.key, anim_elapsed_ms)
+                .unwrap_or_else(|| iced::widget::image::Handle::from_path(&lb.key));
+            layers = layers.push(modals::media_lightbox_modal(
+                &palette,
+                handle,
+                &lb.title,
+                &lb.caption,
+                lb.is_animated,
+            ));
+        }
+
+        if let Some((target, anchor)) = self.context_menu {
+            match target {
+                ContextMenuTarget::Message(msg_id) => {
+                    if let Some(msg) = self
+                        .selected_chat_id
+                        .and_then(|cid| self.histories.get(&cid))
+                        .and_then(|list| list.iter().find(|m| m.id == msg_id))
+                    {
+                        layers = layers.push(context_menu::message_context_menu(
+                            &palette,
+                            &self.i18n,
+                            msg,
+                            anchor,
+                            self.window_size,
+                        ));
+                    }
+                }
+                ContextMenuTarget::Chat(chat_id) => {
+                    if let Some(dialog) = self.dialogs.iter().find(|d| d.id == chat_id) {
+                        layers = layers.push(context_menu::chat_context_menu(
+                            &palette,
+                            &self.i18n,
+                            dialog,
+                            anchor,
+                            self.window_size,
+                        ));
+                    }
+                }
+            }
+        }
+
         if let Some((msg, is_error)) = &self.toast {
             let bg = if *is_error {
                 palette.danger
@@ -1767,6 +2353,11 @@ impl TelegramApp {
                     .align_y(iced::alignment::Vertical::Bottom)
                     .padding(24),
             );
+        }
+
+        // Topmost 60fps GPU Reaction Particle Burst overlay (only mounted while bursts are active!)
+        if !self.reaction_bursts.is_empty() {
+            layers = layers.push(reaction_burst_overlay(&self.reaction_bursts, self.anim_now));
         }
 
         layers.into()

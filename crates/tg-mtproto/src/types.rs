@@ -131,6 +131,14 @@ pub enum MediaAttachment {
         height: u32,
         local_path: Option<PathBuf>,
     },
+    Animation {
+        file_name: String,
+        width: u32,
+        height: u32,
+        duration_secs: u32,
+        mime: String,
+        local_path: Option<PathBuf>,
+    },
     Document {
         file_name: String,
         size_label: String,
@@ -140,10 +148,13 @@ pub enum MediaAttachment {
     VoiceNote {
         duration_secs: u32,
         waveform: Vec<u8>,
+        local_path: Option<PathBuf>,
     },
     Sticker {
         emoji: String,
         pack_name: String,
+        mime: String,
+        local_path: Option<PathBuf>,
     },
     Poll {
         question: String,
@@ -266,6 +277,27 @@ pub enum TelegramCommand {
     PinMessage {
         chat_id: i64,
         message_id: i32,
+    },
+    UnpinMessage {
+        chat_id: i64,
+        message_id: i32,
+    },
+    ForwardMessage {
+        from_chat_id: i64,
+        message_id: i32,
+        to_chat_id: i64,
+    },
+    TogglePinDialog {
+        chat_id: i64,
+        pinned: bool,
+    },
+    ToggleMuteDialog {
+        chat_id: i64,
+        muted: bool,
+    },
+    ToggleArchiveDialog {
+        chat_id: i64,
+        archived: bool,
     },
     SendReaction {
         chat_id: i64,

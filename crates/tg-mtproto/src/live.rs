@@ -83,6 +83,9 @@ pub fn spawn_mtproto_actor() -> (
 
                     let _ = std::fs::create_dir_all(media_cache_dir.join("avatars"));
                     let _ = std::fs::create_dir_all(media_cache_dir.join("photos"));
+                    let _ = std::fs::create_dir_all(media_cache_dir.join("stickers"));
+                    let _ = std::fs::create_dir_all(media_cache_dir.join("gifs"));
+                    let _ = std::fs::create_dir_all(media_cache_dir.join("voice"));
                     let _ = evt_tx.send(TelegramEvent::AuthStageChanged(AuthStage::Connecting));
 
                     match FileSession::open(&session_path) {
@@ -376,26 +379,15 @@ pub fn spawn_mtproto_actor() -> (
                                 }
                             }
 
-                            // Spawn background downloads for photos in this batch that aren't cached yet
-                            let photos_dir = conn.media_cache_dir.join("photos");
-                            for m in raw_msgs {
-                                if let Some(Media::Photo(photo)) = m.media() {
-                                    let msg_id = m.id();
-                                    let dest = photos_dir.join(format!("{chat_id}_{msg_id}.jpg"));
-                                    if !dest.exists() {
-                                        let c = conn.client.clone();
-                                        let tx = evt_tx.clone();
-                                        tokio::spawn(async move {
-                                            if c.download_media(&photo, &dest).await.is_ok() {
-                                                let _ = tx.send(TelegramEvent::MediaDownloaded {
-                                                    chat_id,
-                                                    message_id: msg_id,
-                                                    path: dest,
-                                                });
-                                            }
-                                        });
-                                    }
-                                }
+                            // Spawn background downloads for photos, stickers, GIFs, and voice notes!
+                            for m in &raw_msgs {
+                                spawn_media_download_if_needed(
+                                    &conn.client,
+                                    &evt_tx,
+                                    &conn.media_cache_dir,
+                                    chat_id,
+                                    m,
+                                );
                             }
 
                             converted.reverse();
@@ -650,6 +642,123 @@ pub fn spawn_mtproto_actor() -> (
                             if let Err(e) = conn.client.pin_message(peer_ref, message_id).await {
                                 let _ = evt_tx.send(TelegramEvent::Toast {
                                     message: format!("Pin failed: {e}"),
+                                    is_error: true,
+                                });
+                            }
+                        }
+                    }
+                }
+
+                TelegramCommand::UnpinMessage {
+                    chat_id,
+                    message_id,
+                } => {
+                    if let Some(conn) = active.as_ref() {
+                        if let Some(&peer_ref) = conn.peer_refs.get(&chat_id) {
+                            if let Err(e) = conn.client.unpin_message(peer_ref, message_id).await {
+                                let _ = evt_tx.send(TelegramEvent::Toast {
+                                    message: format!("Unpin failed: {e}"),
+                                    is_error: true,
+                                });
+                            }
+                        }
+                    }
+                }
+
+                TelegramCommand::ForwardMessage {
+                    from_chat_id,
+                    message_id,
+                    to_chat_id,
+                } => {
+                    if let Some(conn) = active.as_ref() {
+                        if let (Some(&src), Some(&dst)) = (
+                            conn.peer_refs.get(&from_chat_id),
+                            conn.peer_refs.get(&to_chat_id),
+                        ) {
+                            match conn.client.forward_messages(dst, &[message_id], src).await {
+                                Ok(_) => {
+                                    let _ = evt_tx.send(TelegramEvent::Toast {
+                                        message: "Message forwarded!".into(),
+                                        is_error: false,
+                                    });
+                                }
+                                Err(e) => {
+                                    let _ = evt_tx.send(TelegramEvent::Toast {
+                                        message: format!("Forward failed: {e}"),
+                                        is_error: true,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+
+                TelegramCommand::TogglePinDialog { chat_id, pinned } => {
+                    if let Some(conn) = active.as_ref() {
+                        if let Some(&peer_ref) = conn.peer_refs.get(&chat_id) {
+                            let req = tl::functions::messages::ToggleDialogPin {
+                                pinned,
+                                peer: tl::enums::InputDialogPeer::Peer(
+                                    tl::types::InputDialogPeer {
+                                        peer: peer_ref.into(),
+                                    },
+                                ),
+                            };
+                            if let Err(e) = conn.client.invoke(&req).await {
+                                let _ = evt_tx.send(TelegramEvent::Toast {
+                                    message: format!("Pin chat failed: {e}"),
+                                    is_error: true,
+                                });
+                            }
+                        }
+                    }
+                }
+
+                TelegramCommand::ToggleMuteDialog { chat_id, muted } => {
+                    if let Some(conn) = active.as_ref() {
+                        if let Some(&peer_ref) = conn.peer_refs.get(&chat_id) {
+                            let req = tl::functions::account::UpdateNotifySettings {
+                                peer: tl::enums::InputNotifyPeer::Peer(
+                                    tl::types::InputNotifyPeer {
+                                        peer: peer_ref.into(),
+                                    },
+                                ),
+                                settings: tl::enums::InputPeerNotifySettings::Settings(
+                                    tl::types::InputPeerNotifySettings {
+                                        show_previews: Some(true),
+                                        silent: Some(muted),
+                                        mute_until: Some(if muted { i32::MAX } else { 0 }),
+                                        sound: None,
+                                        stories_muted: None,
+                                        stories_hide_sender: None,
+                                        stories_sound: None,
+                                    },
+                                ),
+                            };
+                            if let Err(e) = conn.client.invoke(&req).await {
+                                let _ = evt_tx.send(TelegramEvent::Toast {
+                                    message: format!("Mute toggle failed: {e}"),
+                                    is_error: true,
+                                });
+                            }
+                        }
+                    }
+                }
+
+                TelegramCommand::ToggleArchiveDialog { chat_id, archived } => {
+                    if let Some(conn) = active.as_ref() {
+                        if let Some(&peer_ref) = conn.peer_refs.get(&chat_id) {
+                            let req = tl::functions::folders::EditPeerFolders {
+                                folder_peers: vec![tl::enums::InputFolderPeer::Peer(
+                                    tl::types::InputFolderPeer {
+                                        peer: peer_ref.into(),
+                                        folder_id: if archived { 1 } else { 0 },
+                                    },
+                                )],
+                            };
+                            if let Err(e) = conn.client.invoke(&req).await {
+                                let _ = evt_tx.send(TelegramEvent::Toast {
+                                    message: format!("Archive toggle failed: {e}"),
                                     is_error: true,
                                 });
                             }
@@ -1013,14 +1122,21 @@ async fn load_dialogs_into(
             peer.name().unwrap_or("Unknown").to_string()
         };
 
-        let (unread_count, pinned, archived, read_outbox_max_id) = match &dialog.raw {
-            tl::enums::Dialog::Dialog(d) => (
-                d.unread_count.max(0) as u32,
-                d.pinned,
-                d.folder_id == Some(1),
-                d.read_outbox_max_id,
-            ),
-            _ => (0, false, false, 0),
+        let (unread_count, pinned, archived, muted, read_outbox_max_id) = match &dialog.raw {
+            tl::enums::Dialog::Dialog(d) => {
+                let tl::enums::PeerNotifySettings::Settings(ns) = &d.notify_settings;
+                let now_ts = chrono::Utc::now().timestamp();
+                let is_muted = ns.silent == Some(true)
+                    || ns.mute_until.map(|t| (t as i64) > now_ts).unwrap_or(false);
+                (
+                    d.unread_count.max(0) as u32,
+                    d.pinned,
+                    d.folder_id == Some(1),
+                    is_muted,
+                    d.read_outbox_max_id,
+                )
+            }
+            _ => (0, false, false, false, 0),
         };
 
         let (preview, ts, outgoing, read) = if let Some(m) = &dialog.last_message {
@@ -1072,7 +1188,7 @@ async fn load_dialogs_into(
             member_count: None,
             unread_count,
             pinned,
-            muted: false,
+            muted,
             archived,
             last_message_preview: preview,
             last_message_sender: None,
@@ -1124,6 +1240,13 @@ fn spawn_update_listener(
                     match update {
                         Update::NewMessage(m) => {
                             let chat_id = m.peer_id().bare_id().unwrap_or(0);
+                            spawn_media_download_if_needed(
+                                &client,
+                                &evt_tx,
+                                &media_cache_dir,
+                                chat_id,
+                                &m,
+                            );
                             let _ = evt_tx.send(TelegramEvent::MessageIncoming(convert_message(
                                 chat_id,
                                 &m,
@@ -1209,7 +1332,31 @@ fn convert_message(
             })
         }
         Media::Document(doc) => {
-            // Detect voice notes via raw DocumentAttributeAudio
+            let mime = doc.mime_type().unwrap_or("application/octet-stream");
+            let file_name = doc
+                .name()
+                .filter(|n| !n.is_empty())
+                .unwrap_or("document")
+                .to_string();
+
+            // 1. Animated GIF / Telegram MP4 loop
+            if is_animated_doc(&m.raw, mime) {
+                let (width, height, duration_secs) = extract_video_meta(&m.raw);
+                let ext = if mime.contains("gif") { "gif" } else { "mp4" };
+                let cached = media_cache_dir
+                    .join("gifs")
+                    .join(format!("{chat_id}_{msg_id}.{ext}"));
+                return Some(MediaAttachment::Animation {
+                    file_name,
+                    width,
+                    height,
+                    duration_secs,
+                    mime: mime.to_string(),
+                    local_path: if cached.exists() { Some(cached) } else { None },
+                });
+            }
+
+            // 2. Voice notes via raw DocumentAttributeAudio
             if let tl::enums::Message::Message(raw_m) = &m.raw {
                 if let Some(tl::enums::MessageMedia::Document(md)) = &raw_m.media {
                     if let Some(tl::enums::Document::Document(d)) = &md.document {
@@ -1220,10 +1367,20 @@ fn convert_message(
                                         .waveform
                                         .as_deref()
                                         .map(|w| w.iter().take(24).map(|b| (*b % 20) + 4).collect())
-                                        .unwrap_or_else(|| vec![6, 12, 18, 14, 9, 17, 21, 13, 8, 15, 11, 7]);
+                                        .unwrap_or_else(|| {
+                                            vec![6, 12, 18, 14, 9, 17, 21, 13, 8, 15, 11, 7]
+                                        });
+                                    let cached = media_cache_dir
+                                        .join("voice")
+                                        .join(format!("{chat_id}_{msg_id}.ogg"));
                                     return Some(MediaAttachment::VoiceNote {
                                         duration_secs: audio.duration.max(1) as u32,
                                         waveform: wf,
+                                        local_path: if cached.exists() {
+                                            Some(cached)
+                                        } else {
+                                            None
+                                        },
                                     });
                                 }
                             }
@@ -1231,21 +1388,33 @@ fn convert_message(
                     }
                 }
             }
+
             Some(MediaAttachment::Document {
-                file_name: doc
-                    .name()
-                    .filter(|n| !n.is_empty())
-                    .unwrap_or("document")
-                    .to_string(),
+                file_name,
                 size_label: format_bytes(doc.size().unwrap_or(0) as u64),
-                mime: doc.mime_type().unwrap_or("application/octet-stream").into(),
+                mime: mime.into(),
                 local_path: None,
             })
         }
-        Media::Sticker(st) => Some(MediaAttachment::Sticker {
-            emoji: st.emoji().to_string(),
-            pack_name: "Sticker".into(),
-        }),
+        Media::Sticker(st) => {
+            let mime = st.document.mime_type().unwrap_or("image/webp").to_string();
+            let ext = if mime.contains("webm") {
+                "webm"
+            } else if mime.contains("tgsticker") {
+                "tgs"
+            } else {
+                "webp"
+            };
+            let cached = media_cache_dir
+                .join("stickers")
+                .join(format!("{chat_id}_{msg_id}.{ext}"));
+            Some(MediaAttachment::Sticker {
+                emoji: st.emoji().to_string(),
+                pack_name: "Sticker".into(),
+                mime,
+                local_path: if cached.exists() { Some(cached) } else { None },
+            })
+        }
         Media::Poll(poll) => {
             let p = &poll.raw;
             let tl::enums::TextWithEntities::Entities(q) = &p.question;
@@ -1379,5 +1548,163 @@ fn format_bytes(bytes: u64) -> String {
         format!("{:.1} KB", bytes as f64 / 1024.0)
     } else {
         format!("{bytes} B")
+    }
+}
+
+fn is_animated_doc(raw: &tl::enums::Message, mime: &str) -> bool {
+    if mime.eq_ignore_ascii_case("image/gif") {
+        return true;
+    }
+    if let tl::enums::Message::Message(raw_m) = raw {
+        if let Some(tl::enums::MessageMedia::Document(md)) = &raw_m.media {
+            if let Some(tl::enums::Document::Document(d)) = &md.document {
+                for attr in &d.attributes {
+                    if matches!(attr, tl::enums::DocumentAttribute::Animated) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_voice_doc(raw: &tl::enums::Message) -> bool {
+    if let tl::enums::Message::Message(raw_m) = raw {
+        if let Some(tl::enums::MessageMedia::Document(md)) = &raw_m.media {
+            if let Some(tl::enums::Document::Document(d)) = &md.document {
+                for attr in &d.attributes {
+                    if let tl::enums::DocumentAttribute::Audio(a) = attr {
+                        if a.voice {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn extract_video_meta(raw: &tl::enums::Message) -> (u32, u32, u32) {
+    if let tl::enums::Message::Message(raw_m) = raw {
+        if let Some(tl::enums::MessageMedia::Document(md)) = &raw_m.media {
+            if let Some(tl::enums::Document::Document(d)) = &md.document {
+                for attr in &d.attributes {
+                    match attr {
+                        tl::enums::DocumentAttribute::Video(v) => {
+                            return (
+                                v.w.max(120) as u32,
+                                v.h.max(90) as u32,
+                                v.duration.max(1.0) as u32,
+                            );
+                        }
+                        tl::enums::DocumentAttribute::ImageSize(sz) => {
+                            return (sz.w.max(120) as u32, sz.h.max(90) as u32, 2);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    (320, 240, 2)
+}
+
+fn spawn_media_download_if_needed(
+    client: &Client,
+    evt_tx: &mpsc::UnboundedSender<TelegramEvent>,
+    media_cache_dir: &std::path::Path,
+    chat_id: i64,
+    m: &grammers_client::message::Message,
+) {
+    let msg_id = m.id();
+    match m.media() {
+        Some(Media::Photo(photo)) => {
+            let dir = media_cache_dir.join("photos");
+            let _ = std::fs::create_dir_all(&dir);
+            let dest = dir.join(format!("{chat_id}_{msg_id}.jpg"));
+            if !dest.exists() {
+                let c = client.clone();
+                let tx = evt_tx.clone();
+                tokio::spawn(async move {
+                    if c.download_media(&photo, &dest).await.is_ok() {
+                        let _ = tx.send(TelegramEvent::MediaDownloaded {
+                            chat_id,
+                            message_id: msg_id,
+                            path: dest,
+                        });
+                    }
+                });
+            }
+        }
+        Some(Media::Sticker(st)) => {
+            let dir = media_cache_dir.join("stickers");
+            let _ = std::fs::create_dir_all(&dir);
+            let mime = st.document.mime_type().unwrap_or("image/webp");
+            let ext = if mime.contains("webm") {
+                "webm"
+            } else if mime.contains("tgsticker") {
+                "tgs"
+            } else {
+                "webp"
+            };
+            let dest = dir.join(format!("{chat_id}_{msg_id}.{ext}"));
+            if !dest.exists() {
+                let c = client.clone();
+                let tx = evt_tx.clone();
+                tokio::spawn(async move {
+                    if c.download_media(&st.document, &dest).await.is_ok() {
+                        let _ = tx.send(TelegramEvent::MediaDownloaded {
+                            chat_id,
+                            message_id: msg_id,
+                            path: dest,
+                        });
+                    }
+                });
+            }
+        }
+        Some(Media::Document(doc)) => {
+            let mime = doc.mime_type().unwrap_or("");
+            let is_anim = is_animated_doc(&m.raw, mime);
+            let is_voice = is_voice_doc(&m.raw);
+            if is_anim && doc.size().unwrap_or(0) <= 12 * 1024 * 1024 {
+                let dir = media_cache_dir.join("gifs");
+                let _ = std::fs::create_dir_all(&dir);
+                let ext = if mime.contains("gif") { "gif" } else { "mp4" };
+                let dest = dir.join(format!("{chat_id}_{msg_id}.{ext}"));
+                if !dest.exists() {
+                    let c = client.clone();
+                    let tx = evt_tx.clone();
+                    tokio::spawn(async move {
+                        if c.download_media(&doc, &dest).await.is_ok() {
+                            let _ = tx.send(TelegramEvent::MediaDownloaded {
+                                chat_id,
+                                message_id: msg_id,
+                                path: dest,
+                            });
+                        }
+                    });
+                }
+            } else if is_voice && doc.size().unwrap_or(0) <= 5 * 1024 * 1024 {
+                let dir = media_cache_dir.join("voice");
+                let _ = std::fs::create_dir_all(&dir);
+                let dest = dir.join(format!("{chat_id}_{msg_id}.ogg"));
+                if !dest.exists() {
+                    let c = client.clone();
+                    let tx = evt_tx.clone();
+                    tokio::spawn(async move {
+                        if c.download_media(&doc, &dest).await.is_ok() {
+                            let _ = tx.send(TelegramEvent::MediaDownloaded {
+                                chat_id,
+                                message_id: msg_id,
+                                path: dest,
+                            });
+                        }
+                    });
+                }
+            }
+        }
+        _ => {}
     }
 }

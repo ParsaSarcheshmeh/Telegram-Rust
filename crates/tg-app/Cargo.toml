@@ -18,7 +18,7 @@ chrono.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 rfd.workspace = true
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 tg-i18n.workspace = true
 tg-theme.workspace = true
 tg-storage.workspace = true

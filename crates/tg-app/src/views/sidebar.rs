@@ -4,7 +4,9 @@
 use std::collections::HashMap;
 
 use iced::alignment::Horizontal;
-use iced::widget::{Column, Space, button, column, container, row, scrollable, text, text_input};
+use iced::widget::{
+    Column, Space, button, column, container, mouse_area, row, scrollable, text, text_input,
+};
 use iced::{Alignment, Element, Font, Length};
 use tg_i18n::{I18n, is_text_rtl};
 use tg_mtproto::{AuthStage, ChatFolder, DialogItem};
@@ -372,11 +374,14 @@ pub fn sidebar_view<'a>(
             row![text_col].width(Length::Fill).align_y(Alignment::Center)
         };
 
-        let chat_btn = button(row_body)
-            .width(Length::Fill)
-            .padding([8, 10])
-            .style(chat_row_button_style(palette, selected))
-            .on_press(Message::SelectChat(dialog.id));
+        let chat_btn = mouse_area(
+            button(row_body)
+                .width(Length::Fill)
+                .padding([8, 10])
+                .style(chat_row_button_style(palette, selected))
+                .on_press(Message::SelectChat(dialog.id)),
+        )
+        .on_right_press(Message::OpenChatContextMenu(dialog.id));
 
         list_col = list_col.push(chat_btn);
     }

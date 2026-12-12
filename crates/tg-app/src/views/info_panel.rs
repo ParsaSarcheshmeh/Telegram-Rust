@@ -136,9 +136,12 @@ pub fn info_panel_view<'a>(
                 Some(MediaAttachment::Photo { caption_hint, .. }) => {
                     Some(format!("🖼 {caption_hint}"))
                 }
-                Some(MediaAttachment::Sticker { emoji, pack_name }) => {
-                    Some(format!("{emoji} {pack_name}"))
+                Some(MediaAttachment::Animation { file_name, .. }) => {
+                    Some(format!("🎞 GIF • {file_name}"))
                 }
+                Some(MediaAttachment::Sticker {
+                    emoji, pack_name, ..
+                }) => Some(format!("{emoji} {pack_name}")),
                 _ => None,
             },
             InfoMediaTab::Files => match &m.media {

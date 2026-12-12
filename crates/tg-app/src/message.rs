@@ -25,11 +25,52 @@ pub enum InfoMediaTab {
     Voice,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickerTab {
+    Emoji,
+    Stickers,
+    Gifs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextMenuTarget {
+    Message(i32),
+    Chat(i64),
+}
+
 #[derive(Debug, Clone)]
 pub enum Message {
-    // Tick / MTProto event polling
+    // Tick / MTProto event polling / GPU animations / Window tracking
     PollEvents,
     QrPollTick,
+    AnimTick,
+    CursorMoved(iced::Point),
+    WindowResized(iced::Size),
+    VideoFramesDecoded(
+        String,
+        Result<crate::widgets::media_player::DecodedAnimation, String>,
+    ),
+
+    // Right-Click Context Menus, Forward Picker & Media Lightbox
+    OpenMessageContextMenu(i32),
+    OpenChatContextMenu(i64),
+    CloseContextMenu,
+    CopyMessageText(i32),
+    UnpinMessage(i32),
+    OpenForwardModal(i32),
+    CloseForwardModal,
+    ForwardSearchChanged(String),
+    ForwardToChat(i64),
+    ToggleMarkUnread(i64),
+    InspectChatInfo(i64),
+    OpenLightbox {
+        key: String,
+        title: String,
+        caption: String,
+        is_animated: bool,
+    },
+    CloseLightbox,
+    PlayVoiceNote(std::path::PathBuf),
 
     // Navigation & Selection
     SelectFolder(ChatFolder),
@@ -55,7 +96,10 @@ pub enum Message {
     SendMessage,
     ToggleSilentSend,
     ToggleEmojiPicker,
+    SelectPickerTab(PickerTab),
     InsertEmoji(String),
+    SendBuiltinSticker(&'static str),
+    SendBuiltinGif(&'static str),
     AttachFile,
     StartReply(i32),
     CancelReplyOrEdit,

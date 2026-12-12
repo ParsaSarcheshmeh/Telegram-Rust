@@ -5,12 +5,12 @@
 //!   Language & Jalali/RTL, Privacy & Power, Advanced & Proxy + Live RAM Telemetry, Raw TL API)
 
 use iced::widget::{
-    Column, Row, Space, button, checkbox, column, container, qr_code, row, scrollable, slider, text,
-    text_input,
+    Column, Row, Space, button, checkbox, column, container, image, mouse_area, qr_code, row,
+    scrollable, slider, text, text_input,
 };
-use iced::{Alignment, Element, Font, Length};
+use iced::{Alignment, ContentFit, Element, Font, Length};
 use tg_i18n::{I18n, Language};
-use tg_mtproto::{AccountProfile, AuthStage, ChatKind, TL_LAYER};
+use tg_mtproto::{AccountProfile, AuthStage, ChatKind, DialogItem, TL_LAYER};
 use tg_storage::{AppSettings, ProxyKind, VaultEntry};
 use tg_theme::{
     ACCENT_PRESETS, FolderLayout, MessageDensity, TelegramPalette, ThemePreset, WallpaperStyle,
@@ -951,5 +951,200 @@ fn raw_api_tab<'a>(
         .style(move |_| card_style(bg, border, 10.0)),
     ]
     .spacing(10)
+    .into()
+}
+
+/// Telegram Desktop Forward-to-Chat Picker Modal.
+pub fn forward_modal<'a>(
+    palette: &TelegramPalette,
+    i18n: &'a I18n,
+    dialogs: &[DialogItem],
+    search_query: &str,
+) -> Element<'a, Message> {
+    let q = search_query.trim().to_lowercase();
+    let mut list = Column::new().spacing(4);
+    for d in dialogs.iter().filter(|d| {
+        q.is_empty()
+            || d.title.to_lowercase().contains(&q)
+            || d.username
+                .as_deref()
+                .map(|u| u.to_lowercase().contains(&q))
+                .unwrap_or(false)
+    }) {
+        let av = avatar_widget(
+            d.id,
+            d.avatar_initials.clone(),
+            d.avatar_path.as_deref(),
+            d.kind,
+            d.online,
+            palette.online_dot,
+            palette.modal_bg,
+            palette.accent,
+            36.0,
+        );
+        let row_btn = button(
+            row![
+                av,
+                column![
+                    text(d.title.clone())
+                        .size(13.5)
+                        .font(Font {
+                            weight: iced::font::Weight::Bold,
+                            ..Font::with_name("Vazirmatn")
+                        })
+                        .color(to_color(palette.text_primary)),
+                    text(d.status_text.clone())
+                        .size(11)
+                        .color(to_color(palette.text_secondary)),
+                ]
+                .spacing(1)
+                .width(Length::Fill),
+                text("↪").size(15).color(to_color(palette.accent)),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .padding([8, 10])
+        .style(icon_button_style(palette, false))
+        .on_press(Message::ForwardToChat(d.id));
+        list = list.push(row_btn);
+    }
+
+    let card = container(
+        column![
+            row![
+                text(i18n.t("forward.title"))
+                    .size(16)
+                    .font(Font {
+                        weight: iced::font::Weight::Bold,
+                        ..Font::with_name("Vazirmatn")
+                    })
+                    .color(to_color(palette.text_primary)),
+                Space::new().width(Length::Fill),
+                button(text("✕").size(14))
+                    .padding([4, 9])
+                    .style(icon_button_style(palette, false))
+                    .on_press(Message::CloseForwardModal),
+            ]
+            .align_y(Alignment::Center),
+            text_input(i18n.t("forward.search"), search_query)
+                .on_input(Message::ForwardSearchChanged)
+                .padding([9, 12])
+                .size(13)
+                .style(telegram_input_style(palette, 16.0)),
+            scrollable(list)
+                .height(Length::Fixed(340.0))
+                .style(slim_scrollable_style(palette)),
+        ]
+        .spacing(12)
+        .padding(18),
+    )
+    .width(Length::Fixed(390.0))
+    .style({
+        let p = palette.clone();
+        move |_| modal_card_style(&p)
+    });
+
+    let backdrop = palette.modal_backdrop;
+    mouse_area(
+        container(card)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .style(move |_| panel_style(backdrop, None)),
+    )
+    .on_press(Message::CloseForwardModal)
+    .into()
+}
+
+/// Full-Screen Telegram Media Lightbox (Photos & Live Animated GIFs).
+pub fn media_lightbox_modal<'a>(
+    palette: &TelegramPalette,
+    handle: image::Handle,
+    title: &str,
+    caption: &str,
+    is_animated: bool,
+) -> Element<'a, Message> {
+    let mut header = row![
+        text(title.to_string())
+            .size(14.5)
+            .font(Font {
+                weight: iced::font::Weight::Bold,
+                ..Font::with_name("Vazirmatn")
+            })
+            .color(to_color(tg_theme::Rgba::rgb(255, 255, 255))),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    if is_animated {
+        header = header.push(
+            container(
+                text("GIF")
+                    .size(10.5)
+                    .font(Font {
+                        weight: iced::font::Weight::Bold,
+                        ..Font::with_name("Vazirmatn")
+                    })
+                    .color(to_color(tg_theme::Rgba::rgb(255, 255, 255))),
+            )
+            .padding([2, 7])
+            .style({
+                let acc = palette.accent;
+                move |_| pill_badge_style(acc, 6.0)
+            }),
+        );
+    }
+
+    header = header.push(Space::new().width(Length::Fill)).push(
+        button(
+            text("✕")
+                .size(16)
+                .color(to_color(tg_theme::Rgba::rgb(255, 255, 255))),
+        )
+        .padding([6, 12])
+        .style(icon_button_style(palette, false))
+        .on_press(Message::CloseLightbox),
+    );
+
+    let mut body = column![
+        container(header).width(Length::Fill).padding([12, 20]),
+        container(
+            image(handle)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .content_fit(ContentFit::Contain),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding([12, 48])
+        .center_x(Length::Fill)
+        .center_y(Length::Fill),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill);
+
+    if !caption.is_empty() {
+        body = body.push(
+            container(
+                text(caption.to_string())
+                    .size(13.5)
+                    .color(to_color(tg_theme::Rgba::rgb(240, 244, 248))),
+            )
+            .width(Length::Fill)
+            .center_x(Length::Fill)
+            .padding([12, 24]),
+        );
+    }
+
+    mouse_area(
+        container(body)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(|_| panel_style(tg_theme::Rgba::rgba(8, 12, 18, 232), None)),
+    )
+    .on_press(Message::CloseLightbox)
     .into()
 }
