@@ -2,6 +2,7 @@
 
 pub mod demo;
 pub mod live;
+pub mod phone;
 pub mod session;
 pub mod types;
 
@@ -10,6 +11,10 @@ pub use grammers_tl_types as tl;
 
 pub use demo::{DemoDataset, build_demo_dataset};
 pub use live::spawn_mtproto_actor;
+pub use phone::{
+    COUNTRIES, Country, detect_country_from_international, find_country_by_code,
+    normalize_phone_number,
+};
 pub use types::{
     AccountProfile, AuthStage, ChatFolder, ChatKind, ChatMessage, DialogItem, MediaAttachment,
     PollOption, ReactionCount, TelegramCommand, TelegramEvent,

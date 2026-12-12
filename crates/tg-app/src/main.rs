@@ -26,8 +26,10 @@ use iced::{Alignment, Element, Font, Length, Subscription, Task, Theme};
 use tg_i18n::I18n;
 use tg_mtproto::session::FileSession;
 use tg_mtproto::{
-    AccountProfile, AuthStage, ChatFolder, ChatKind, ChatMessage, DialogItem, MediaAttachment,
-    ReactionCount, TelegramCommand, TelegramEvent, build_demo_dataset, spawn_mtproto_actor,
+    AccountProfile, AuthStage, COUNTRIES, ChatFolder, ChatKind, ChatMessage, Country, DialogItem,
+    MediaAttachment, ReactionCount, TelegramCommand, TelegramEvent, build_demo_dataset,
+    detect_country_from_international, find_country_by_code, normalize_phone_number,
+    spawn_mtproto_actor,
 };
 use tg_storage::{AppSettings, LocalStore, VaultEntry};
 use tg_theme::{FolderLayout, Rgba, ThemePreset};
@@ -70,6 +72,8 @@ struct TelegramApp {
     i18n: I18n,
     auth_stage: AuthStage,
     sign_in_method: SignInMethod,
+    selected_country: Option<Country>,
+    country_code: String,
     show_sign_in_api_fields: bool,
     me: AccountProfile,
 
@@ -204,12 +208,23 @@ impl TelegramApp {
             tl_layer: tg_mtproto::TL_LAYER,
         };
 
+        // Smart initial country detection from saved phone or default to Iran (+98)
+        let (selected_country, country_code) =
+            if let Some((c, _)) = detect_country_from_international(&settings.last_phone) {
+                (Some(c), format!("+{}", c.dial_code))
+            } else {
+                let default_c = COUNTRIES[0]; // Iran (+98)
+                (Some(default_c), format!("+{}", default_c.dial_code))
+            };
+
         let app = Self {
             store,
             settings,
             i18n,
             auth_stage: initial_stage,
             sign_in_method: SignInMethod::Phone,
+            selected_country,
+            country_code,
             show_sign_in_api_fields: false,
             me,
             cmd_tx,
@@ -1041,6 +1056,19 @@ impl TelegramApp {
             Message::SelectSignInMethod(method) => {
                 self.sign_in_method = method;
             }
+            Message::CountrySelected(country) => {
+                self.selected_country = Some(country);
+                self.country_code = format!("+{}", country.dial_code);
+            }
+            Message::CountryCodeChanged(code) => {
+                let clean = if code.starts_with('+') || code.is_empty() {
+                    code
+                } else {
+                    format!("+{code}")
+                };
+                self.selected_country = find_country_by_code(&clean);
+                self.country_code = clean;
+            }
             Message::ToggleSignInApiFields => {
                 self.show_sign_in_api_fields = !self.show_sign_in_api_fields;
             }
@@ -1059,31 +1087,48 @@ impl TelegramApp {
                 self.persist_settings();
             }
             Message::PhoneChanged(v) => {
-                self.settings.last_phone = v;
+                // Auto-detect country if the user types/pastes a full international number (`+98...` or `0098...`)
+                if let Some((country, remainder)) = detect_country_from_international(&v) {
+                    self.selected_country = Some(country);
+                    self.country_code = format!("+{}", country.dial_code);
+                    self.settings.last_phone = remainder;
+                } else {
+                    self.settings.last_phone = v;
+                }
                 self.persist_settings();
             }
             Message::LoginCodeChanged(v) => self.login_code = v,
             Message::Password2FAChanged(v) => self.password_2fa = v,
             Message::ConnectLiveMtProto => {
-                if self.settings.last_phone.trim().is_empty() {
-                    self.show_toast(
-                        "Enter your phone number in international format (e.g. +98912...)",
-                        true,
-                    );
-                    return Task::none();
+                match normalize_phone_number(&self.country_code, &self.settings.last_phone) {
+                    Ok(e164) => {
+                        if matches!(self.auth_stage, AuthStage::AwaitingPhone) {
+                            let _ = self
+                                .cmd_tx
+                                .send(TelegramCommand::RequestLoginCode { phone: e164 });
+                        } else {
+                            self.start_mtproto_connect(false);
+                        }
+                    }
+                    Err(err) => {
+                        self.show_toast(err, true);
+                    }
                 }
-                self.start_mtproto_connect(false);
             }
             Message::ConnectWithQr => {
                 self.sign_in_method = SignInMethod::QrCode;
                 self.start_mtproto_connect(true);
             }
             Message::RequestLoginCode => {
-                let phone = self.settings.last_phone.trim().to_string();
-                if phone.is_empty() {
-                    self.show_toast("Enter your phone number (+98...)", true);
-                } else {
-                    let _ = self.cmd_tx.send(TelegramCommand::RequestLoginCode { phone });
+                match normalize_phone_number(&self.country_code, &self.settings.last_phone) {
+                    Ok(e164) => {
+                        let _ = self
+                            .cmd_tx
+                            .send(TelegramCommand::RequestLoginCode { phone: e164 });
+                    }
+                    Err(err) => {
+                        self.show_toast(err, true);
+                    }
                 }
             }
             Message::SubmitLoginCode => {
@@ -1172,6 +1217,8 @@ impl TelegramApp {
                 }
                 match self.e2e_stage {
                     0 => {
+                        // Exercise phone normalization preview on the Sign-In screen
+                        self.settings.last_phone = "0912 345 6789".into();
                         self.e2e_stage = 1;
                     }
                     1 => {
@@ -1263,12 +1310,14 @@ impl TelegramApp {
                     self.dialogs_loading = true;
                     self.show_toast("Signed in via live Telegram MTProto 2.0!", false);
                 }
-                if matches!(stage, AuthStage::AwaitingPhone)
-                    && !self.settings.last_phone.trim().is_empty()
-                {
-                    let _ = self.cmd_tx.send(TelegramCommand::RequestLoginCode {
-                        phone: self.settings.last_phone.trim().to_string(),
-                    });
+                if matches!(stage, AuthStage::AwaitingPhone) {
+                    if let Ok(e164) =
+                        normalize_phone_number(&self.country_code, &self.settings.last_phone)
+                    {
+                        let _ = self
+                            .cmd_tx
+                            .send(TelegramCommand::RequestLoginCode { phone: e164 });
+                    }
                 }
                 self.auth_stage = stage;
             }
@@ -1507,6 +1556,8 @@ impl TelegramApp {
                 &self.settings,
                 &self.auth_stage,
                 self.sign_in_method,
+                self.selected_country,
+                &self.country_code,
                 self.qr_data.as_ref(),
                 &self.login_code,
                 &self.password_2fa,

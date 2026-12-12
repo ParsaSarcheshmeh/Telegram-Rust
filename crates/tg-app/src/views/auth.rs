@@ -11,11 +11,14 @@
 use std::sync::OnceLock;
 
 use iced::widget::{
-    Column, Space, button, column, container, image, qr_code, row, scrollable, text, text_input,
+    Column, Space, button, column, container, image, pick_list, qr_code, row, scrollable, text,
+    text_input,
 };
 use iced::{Alignment, ContentFit, Element, Font, Length};
 use tg_i18n::{I18n, Language};
-use tg_mtproto::{AuthStage, TL_LAYER};
+use tg_mtproto::{
+    AuthStage, COUNTRIES, Country, TL_LAYER, normalize_phone_number,
+};
 use tg_storage::AppSettings;
 use tg_theme::TelegramPalette;
 
@@ -41,6 +44,8 @@ pub fn sign_in_view<'a>(
     settings: &AppSettings,
     auth_stage: &AuthStage,
     method: SignInMethod,
+    selected_country: Option<Country>,
+    country_code: &str,
     qr_data: Option<&'a qr_code::Data>,
     login_code: &str,
     password_2fa: &str,
@@ -298,20 +303,66 @@ pub fn sign_in_view<'a>(
                 }
             }
             SignInMethod::Phone => {
+                let country_picker = pick_list(
+                    COUNTRIES,
+                    selected_country,
+                    Message::CountrySelected,
+                )
+                .placeholder(i18n.t("signin.country"))
+                .width(Length::Fill)
+                .padding([10, 14]);
+
+                let code_input = text_input("+98", country_code)
+                    .on_input(Message::CountryCodeChanged)
+                    .width(Length::Fixed(86.0))
+                    .padding([11, 12])
+                    .size(15)
+                    .style(telegram_input_style(palette, 10.0));
+
+                let local_placeholder = match selected_country.map(|c| c.iso) {
+                    Some("IR") => "912 345 6789 (or 0912...)",
+                    Some("US") | Some("CA") => "415 555 0194",
+                    Some("GB") => "7700 900123",
+                    _ => "Phone number",
+                };
+
+                let phone_input = text_input(local_placeholder, &settings.last_phone)
+                    .on_input(Message::PhoneChanged)
+                    .on_submit(Message::ConnectLiveMtProto)
+                    .padding([11, 14])
+                    .size(15)
+                    .style(telegram_input_style(palette, 10.0));
+
+                let (preview_str, preview_col) = if settings.last_phone.trim().is_empty() {
+                    (
+                        format!("{} {} ...", i18n.t("signin.will_send_to"), country_code),
+                        palette.text_muted,
+                    )
+                } else {
+                    match normalize_phone_number(country_code, &settings.last_phone) {
+                        Ok(e164) => (
+                            format!("{} {e164}", i18n.t("signin.will_send_to")),
+                            palette.success,
+                        ),
+                        Err(err) => (err.to_string(), palette.warning),
+                    }
+                };
+                let preview_row = text(preview_str).size(11.5).color(to_color(preview_col));
+
                 body = body
                     .push(
-                        text(i18n.t("auth.phone"))
-                            .size(12.5)
+                        text(i18n.t("signin.country"))
+                            .size(12)
                             .color(to_color(palette.text_secondary)),
                     )
+                    .push(country_picker)
                     .push(
-                        text_input("+98 912 345 6789", &settings.last_phone)
-                            .on_input(Message::PhoneChanged)
-                            .on_submit(Message::ConnectLiveMtProto)
-                            .padding([11, 14])
-                            .size(15)
-                            .style(telegram_input_style(palette, 10.0)),
+                        text(i18n.t("signin.phone_local"))
+                            .size(12)
+                            .color(to_color(palette.text_secondary)),
                     )
+                    .push(row![code_input, phone_input].spacing(8).align_y(Alignment::Center))
+                    .push(preview_row)
                     .push(
                         button(
                             container(text(i18n.t("signin.next")).size(14).font(Font {

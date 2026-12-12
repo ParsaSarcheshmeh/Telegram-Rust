@@ -1,7 +1,7 @@
 //! Complete Elm-architecture Message enum for Telegram-Rust.
 
 use tg_i18n::Language;
-use tg_mtproto::ChatFolder;
+use tg_mtproto::{ChatFolder, Country};
 use tg_storage::ProxyKind;
 use tg_theme::{FolderLayout, MessageDensity, Rgba, ThemePreset, WallpaperStyle};
 
@@ -100,6 +100,8 @@ pub enum Message {
 
     // Live MTProto Auth & Connection
     SelectSignInMethod(SignInMethod),
+    CountrySelected(Country),
+    CountryCodeChanged(String),
     ToggleSignInApiFields,
     OpenSignInScreen,
     ApiIdChanged(String),
