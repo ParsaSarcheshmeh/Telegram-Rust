@@ -1,0 +1,122 @@
+//! Complete Elm-architecture Message enum for Telegram-Rust.
+
+use tg_i18n::Language;
+use tg_mtproto::ChatFolder;
+use tg_storage::ProxyKind;
+use tg_theme::{FolderLayout, MessageDensity, Rgba, ThemePreset, WallpaperStyle};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsTab {
+    Account,
+    Appearance,
+    Language,
+    Privacy,
+    Advanced,
+    RawApi,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InfoMediaTab {
+    Media,
+    Files,
+    Links,
+    Voice,
+}
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    // Tick / MTProto event polling
+    PollEvents,
+
+    // Navigation & Selection
+    SelectFolder(ChatFolder),
+    SelectChat(i64),
+    SearchChanged(String),
+    ToggleChatSearch,
+    ChatSearchChanged(String),
+    ToggleInfoPanel,
+    SelectInfoMediaTab(InfoMediaTab),
+    ToggleDrawer,
+    OpenSettings(SettingsTab),
+    CloseSettings,
+    OpenVault,
+    CloseVault,
+    DismissToast,
+
+    // Chat Composer & Messaging
+    ComposerChanged(String),
+    SendMessage,
+    ToggleSilentSend,
+    ToggleEmojiPicker,
+    InsertEmoji(String),
+    AttachFile,
+    StartReply(i32),
+    CancelReplyOrEdit,
+    StartEdit(i32),
+    DeleteMessage(i32),
+    PinMessage(i32),
+    ToggleReaction(i32, String),
+    VotePoll(i32, usize),
+    ToggleMuteChat(i64),
+    TogglePinChat(i64),
+    ToggleArchiveChat(i64),
+    CreateNewGroup,
+    CreateNewChannel,
+
+    // Theme & Deep Customization
+    SelectThemePreset(ThemePreset),
+    ToggleQuickNightMode,
+    SelectAccentColor(Option<Rgba>),
+    CustomAccentHexChanged(String),
+    ApplyCustomAccentHex,
+    BubbleRadiusChanged(f32),
+    FontSizeChanged(f32),
+    SelectDensity(MessageDensity),
+    SelectWallpaper(WallpaperStyle),
+    SelectFolderLayout(FolderLayout),
+    ImportThemeFile,
+    ExportThemeFile,
+
+    // Language & Regional (Persian / English / Global)
+    SelectLanguage(Language),
+    ToggleJalaliCalendar(bool),
+    TogglePersianDigits(bool),
+    ToggleAutoRtl(bool),
+    ImportLanguagePack,
+    ExportLanguagePack,
+
+    // Privacy & Power Features
+    ToggleGhostMode(bool),
+    ToggleAntiDeleteVault(bool),
+    ToggleReadReceipts(bool),
+    ToggleTypingStatus(bool),
+
+    // Live MTProto Auth & Connection
+    ApiIdChanged(String),
+    ApiHashChanged(String),
+    PhoneChanged(String),
+    LoginCodeChanged(String),
+    Password2FAChanged(String),
+    ConnectLiveMtProto,
+    RequestLoginCode,
+    SubmitLoginCode,
+    Submit2FAPassword,
+    StartQrLogin,
+    SwitchToDemoMode,
+    SignOutLive,
+
+    // Proxy & Advanced
+    SelectProxyKind(ProxyKind),
+    ProxyHostChanged(String),
+    ProxyPortChanged(String),
+    ProxyUserChanged(String),
+    ProxyPassChanged(String),
+    ApplyProxySettings,
+    ClearLocalCache,
+
+    // Raw Telegram TL API Explorer
+    RawResolveInputChanged(String),
+    InvokeRawPing,
+    InvokeRawGetConfig,
+    InvokeRawResolve,
+}

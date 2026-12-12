@@ -1,0 +1,12 @@
+[package]
+name = "tg-i18n"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Multilingual i18n, RTL layout, Jalali/Shamsi calendar, and Telegram language pack loader for Telegram-Rust"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+thiserror.workspace = true

@@ -1,0 +1,16 @@
+[package]
+name = "tg-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Low-memory SQLite persistence, settings store, drafts, and Anti-Delete Vault for Telegram-Rust"
+
+[dependencies]
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+directories.workspace = true
+chrono.workspace = true
+tg-theme.workspace = true
+tg-i18n.workspace = true

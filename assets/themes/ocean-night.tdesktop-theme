@@ -1,0 +1,10 @@
+// Sample Telegram Desktop theme file compatible with Telegram-Rust (.tdesktop-theme)
+// Import via Settings -> Chat Settings -> Import Theme JSON / .tdesktop-theme
+windowBg: #101924;
+windowFg: #f2f6fa;
+windowSubTextFg: #8aa0b8;
+windowBgActive: #2aabee;
+dialogsBgActive: #1e4266;
+msgInBg: #182635;
+msgOutBg: #24527a;
+historyPeer1NameFg: #64b5f6;

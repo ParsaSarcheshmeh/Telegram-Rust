@@ -1,0 +1,1315 @@
+//! Telegram-Rust — Full Native Telegram Desktop Port in Pure Rust.
+//!
+//! Architecture:
+//! - Pure-Rust MTProto 2.0 + Full TL Schema via `tg-mtproto` (`grammers-client 0.12`)
+//! - GPU-accelerated zero-WebView Desktop UI via `iced 0.14` (wgpu + tiny-skia + cosmic-text)
+//! - Embedded Vazirmatn Regular & Bold fonts for razor-sharp Persian/Arabic RTL + English rendering
+//! - Accurate Jalali/Shamsi calendar & Persian digits (`tg-i18n`)
+//! - Exact Telegram Desktop themes + deep customization + `.tdesktop-theme` import (`tg-theme`)
+//! - Ultra-low-memory SQLite settings, drafts & Anti-Delete Vault (`tg-storage`)
+
+mod message;
+mod style;
+mod views;
+mod widgets;
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use chrono::Utc;
+use iced::widget::{Row, Stack, button, container, qr_code, row, text};
+use iced::{Alignment, Element, Font, Length, Size, Subscription, Task, Theme};
+use tg_i18n::I18n;
+use tg_mtproto::{
+    AccountProfile, AuthStage, ChatFolder, ChatKind, ChatMessage, DialogItem, MediaAttachment,
+    ReactionCount, TelegramCommand, TelegramEvent, build_demo_dataset, spawn_mtproto_actor,
+};
+use tg_storage::{AppSettings, LocalStore, VaultEntry};
+use tg_theme::{FolderLayout, Rgba, ThemePreset};
+use tokio::sync::mpsc;
+
+use crate::message::{InfoMediaTab, Message, SettingsTab};
+use crate::style::{iced_theme_from_palette, pill_badge_style, to_color};
+use crate::views::{chat, info_panel, modals, rail, sidebar};
+
+const VAZIRMATN_REGULAR: &[u8] = include_bytes!("../../../assets/fonts/Vazirmatn-Regular.ttf");
+const VAZIRMATN_BOLD: &[u8] = include_bytes!("../../../assets/fonts/Vazirmatn-Bold.ttf");
+
+fn main() -> iced::Result {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn,tg_mtproto=info")),
+        )
+        .try_init();
+
+    iced::application(TelegramApp::boot, TelegramApp::update, TelegramApp::view)
+        .title(TelegramApp::title)
+        .theme(TelegramApp::theme)
+        .subscription(TelegramApp::subscription)
+        .font(VAZIRMATN_REGULAR)
+        .font(VAZIRMATN_BOLD)
+        .default_font(Font::with_name("Vazirmatn"))
+        .window_size(Size::new(1280.0, 820.0))
+        .centered()
+        .antialiasing(true)
+        .run()
+}
+
+struct TelegramApp {
+    store: Option<LocalStore>,
+    settings: AppSettings,
+    i18n: I18n,
+    auth_stage: AuthStage,
+    me: AccountProfile,
+
+    // Live MTProto async actor channels
+    cmd_tx: mpsc::UnboundedSender<TelegramCommand>,
+    evt_rx: Arc<Mutex<mpsc::UnboundedReceiver<TelegramEvent>>>,
+
+    // Telegram data state
+    dialogs: Vec<DialogItem>,
+    histories: HashMap<i64, Vec<ChatMessage>>,
+    drafts: HashMap<i64, String>,
+    vault_entries: Vec<VaultEntry>,
+
+    // Navigation & UI state
+    active_folder: ChatFolder,
+    selected_chat_id: Option<i64>,
+    search_query: String,
+    chat_search_open: bool,
+    chat_search_query: String,
+    info_panel_open: bool,
+    info_media_tab: InfoMediaTab,
+    drawer_open: bool,
+    settings_open: Option<SettingsTab>,
+    vault_open: bool,
+
+    // Composer state
+    composer_text: String,
+    reply_to_id: Option<i32>,
+    editing_msg_id: Option<i32>,
+    silent_send: bool,
+    show_emoji_picker: bool,
+
+    // Auth / Customization / Raw API input buffers
+    login_code: String,
+    password_2fa: String,
+    qr_data: Option<qr_code::Data>,
+    custom_accent_hex: String,
+    proxy_port_str: String,
+    raw_resolve_input: String,
+    raw_api_output: String,
+
+    // Transient notification toast
+    toast: Option<(String, bool)>,
+    next_local_msg_id: i32,
+}
+
+impl TelegramApp {
+    fn boot() -> (Self, Task<Message>) {
+        let store = LocalStore::open_default().ok();
+        let settings = store
+            .as_ref()
+            .map(LocalStore::load_settings)
+            .unwrap_or_default();
+        let drafts = store
+            .as_ref()
+            .map(LocalStore::load_drafts)
+            .unwrap_or_default();
+        let vault_entries = store
+            .as_ref()
+            .map(|s| s.list_vault_entries(100))
+            .unwrap_or_default();
+
+        let mut i18n = I18n::new(settings.language);
+        i18n.use_jalali_calendar = settings.use_jalali_calendar;
+        i18n.use_persian_digits = settings.use_persian_digits;
+        i18n.auto_rtl = settings.auto_rtl;
+
+        let demo = build_demo_dataset();
+        let (cmd_tx, evt_rx) = spawn_mtproto_actor();
+        let selected_chat_id = demo.dialogs.get(1).map(|d| d.id).or(Some(1));
+        let custom_accent_hex = settings
+            .customization
+            .custom_accent
+            .map(Rgba::to_hex)
+            .unwrap_or_else(|| "#2aabee".into());
+        let proxy_port_str = settings.proxy.port.to_string();
+
+        let app = Self {
+            store,
+            settings,
+            i18n,
+            auth_stage: AuthStage::Demo,
+            me: demo.me,
+            cmd_tx,
+            evt_rx: Arc::new(Mutex::new(evt_rx)),
+            dialogs: demo.dialogs,
+            histories: demo.histories,
+            drafts,
+            vault_entries,
+            active_folder: ChatFolder::All,
+            selected_chat_id,
+            search_query: String::new(),
+            chat_search_open: false,
+            chat_search_query: String::new(),
+            info_panel_open: false,
+            info_media_tab: InfoMediaTab::Media,
+            drawer_open: false,
+            settings_open: None,
+            vault_open: false,
+            composer_text: String::new(),
+            reply_to_id: None,
+            editing_msg_id: None,
+            silent_send: false,
+            show_emoji_picker: false,
+            login_code: String::new(),
+            password_2fa: String::new(),
+            qr_data: None,
+            custom_accent_hex,
+            proxy_port_str,
+            raw_resolve_input: "@telegram".into(),
+            raw_api_output: String::new(),
+            toast: None,
+            next_local_msg_id: 10_000,
+        };
+
+        (app, Task::none())
+    }
+
+    fn title(&self) -> String {
+        let unread: u32 = self
+            .dialogs
+            .iter()
+            .filter(|d| !d.archived)
+            .map(|d| d.unread_count)
+            .sum();
+        if unread > 0 {
+            format!("{} ({})", self.i18n.t("app.name"), self.i18n.fmt_number(unread))
+        } else {
+            self.i18n.t("app.name").to_string()
+        }
+    }
+
+    fn theme(&self) -> Theme {
+        iced_theme_from_palette(&self.settings.customization.resolved_palette())
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        iced::time::every(Duration::from_millis(90)).map(|_| Message::PollEvents)
+    }
+
+    fn persist_settings(&self) {
+        if let Some(store) = &self.store {
+            let _ = store.save_settings(&self.settings);
+        }
+    }
+
+    fn is_live(&self) -> bool {
+        matches!(self.auth_stage, AuthStage::Authorized(_))
+    }
+
+    fn show_toast(&mut self, msg: impl Into<String>, is_error: bool) {
+        self.toast = Some((msg.into(), is_error));
+    }
+
+    fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::PollEvents => {
+                let mut drained = Vec::new();
+                if let Ok(mut rx) = self.evt_rx.try_lock() {
+                    while let Ok(evt) = rx.try_recv() {
+                        drained.push(evt);
+                    }
+                }
+                for evt in drained {
+                    self.handle_mtproto_event(evt);
+                }
+            }
+
+            Message::SelectFolder(folder) => {
+                self.active_folder = folder;
+            }
+            Message::SelectChat(chat_id) => {
+                // Save current draft before switching
+                if let Some(prev_id) = self.selected_chat_id {
+                    self.save_chat_draft(prev_id, &self.composer_text.clone());
+                }
+                self.selected_chat_id = Some(chat_id);
+                self.drawer_open = false;
+                self.reply_to_id = None;
+                self.editing_msg_id = None;
+                self.composer_text = self.drafts.get(&chat_id).cloned().unwrap_or_default();
+
+                // Mark read (respecting Ghost Mode!)
+                if !self.settings.privacy.ghost_mode {
+                    if let Some(d) = self.dialogs.iter_mut().find(|d| d.id == chat_id) {
+                        d.unread_count = 0;
+                    }
+                    if self.is_live() {
+                        let _ = self.cmd_tx.send(TelegramCommand::MarkRead {
+                            chat_id,
+                            ghost_mode: self.settings.privacy.ghost_mode,
+                        });
+                    }
+                }
+
+                if self.is_live() && !self.histories.contains_key(&chat_id) {
+                    let _ = self.cmd_tx.send(TelegramCommand::LoadHistory {
+                        chat_id,
+                        limit: 60,
+                    });
+                }
+            }
+            Message::SearchChanged(q) => self.search_query = q,
+            Message::ToggleChatSearch => {
+                self.chat_search_open = !self.chat_search_open;
+                if !self.chat_search_open {
+                    self.chat_search_query.clear();
+                }
+            }
+            Message::ChatSearchChanged(q) => self.chat_search_query = q,
+            Message::ToggleInfoPanel => self.info_panel_open = !self.info_panel_open,
+            Message::SelectInfoMediaTab(tab) => self.info_media_tab = tab,
+            Message::ToggleDrawer => self.drawer_open = !self.drawer_open,
+            Message::OpenSettings(tab) => {
+                self.drawer_open = false;
+                self.settings_open = Some(tab);
+            }
+            Message::CloseSettings => self.settings_open = None,
+            Message::OpenVault => {
+                self.drawer_open = false;
+                self.settings_open = None;
+                if let Some(store) = &self.store {
+                    self.vault_entries = store.list_vault_entries(120);
+                }
+                self.vault_open = true;
+            }
+            Message::CloseVault => self.vault_open = false,
+            Message::DismissToast => self.toast = None,
+
+            Message::ComposerChanged(val) => {
+                self.composer_text = val;
+                if let Some(chat_id) = self.selected_chat_id {
+                    self.save_chat_draft(chat_id, &self.composer_text.clone());
+                }
+            }
+            Message::SendMessage => {
+                let text = self.composer_text.trim().to_string();
+                let Some(chat_id) = self.selected_chat_id else {
+                    return Task::none();
+                };
+                if text.is_empty() {
+                    return Task::none();
+                }
+
+                if let Some(edit_id) = self.editing_msg_id.take() {
+                    let mut vault_capture: Option<(String, String)> = None;
+                    if let Some(msgs) = self.histories.get_mut(&chat_id) {
+                        if let Some(m) = msgs.iter_mut().find(|m| m.id == edit_id) {
+                            if self.settings.privacy.anti_delete_vault {
+                                vault_capture = Some((m.sender_name.clone(), m.text.clone()));
+                            }
+                            m.text = text.clone();
+                            m.edited = true;
+                        }
+                    }
+                    if let Some((sender, orig)) = vault_capture {
+                        let title = self.chat_title(chat_id);
+                        self.record_vault(chat_id, &title, edit_id, &sender, &orig, "edited");
+                    }
+                    if self.is_live() {
+                        let _ = self.cmd_tx.send(TelegramCommand::EditMessage {
+                            chat_id,
+                            message_id: edit_id,
+                            new_text: text,
+                        });
+                    }
+                } else {
+                    let reply_to = self.reply_to_id.take();
+                    if self.is_live() {
+                        let _ = self.cmd_tx.send(TelegramCommand::SendMessage {
+                            chat_id,
+                            text: text.clone(),
+                            reply_to,
+                            silent: self.silent_send,
+                        });
+                    } else {
+                        let reply_preview = reply_to.and_then(|rid| {
+                            self.histories.get(&chat_id).and_then(|list| {
+                                list.iter()
+                                    .find(|m| m.id == rid)
+                                    .map(|m| (m.sender_name.clone(), m.text.clone()))
+                            })
+                        });
+                        let new_id = self.next_local_msg_id;
+                        self.next_local_msg_id += 1;
+                        let now = Utc::now().timestamp();
+                        let msg = ChatMessage {
+                            id: new_id,
+                            chat_id,
+                            sender_id: self.me.id,
+                            sender_name: self.me.display_name.clone(),
+                            outgoing: true,
+                            text: text.clone(),
+                            timestamp: now,
+                            edited: false,
+                            read: true,
+                            pinned: false,
+                            silent: self.silent_send,
+                            views: None,
+                            reply_to_id: reply_to,
+                            reply_preview,
+                            forwarded_from: None,
+                            media: None,
+                            reactions: vec![],
+                            deleted_in_vault: false,
+                        };
+                        self.histories.entry(chat_id).or_default().push(msg);
+                        if let Some(d) = self.dialogs.iter_mut().find(|d| d.id == chat_id) {
+                            d.last_message_preview = text;
+                            d.last_message_sender = None;
+                            d.last_message_time = now;
+                            d.last_message_outgoing = true;
+                            d.last_message_read = true;
+                        }
+                    }
+                }
+
+                self.composer_text.clear();
+                self.save_chat_draft(chat_id, "");
+                self.show_emoji_picker = false;
+            }
+            Message::ToggleSilentSend => self.silent_send = !self.silent_send,
+            Message::ToggleEmojiPicker => self.show_emoji_picker = !self.show_emoji_picker,
+            Message::InsertEmoji(emoji) => self.composer_text.push_str(&emoji),
+            Message::AttachFile => {
+                if let Some(chat_id) = self.selected_chat_id {
+                    if let Some(path) = rfd::FileDialog::new().pick_file() {
+                        if self.is_live() {
+                            let _ = self.cmd_tx.send(TelegramCommand::SendFile {
+                                chat_id,
+                                path,
+                                caption: self.composer_text.clone(),
+                                silent: self.silent_send,
+                            });
+                            self.composer_text.clear();
+                        } else {
+                            let file_name = path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("attachment")
+                                .to_string();
+                            let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                            let size_label = if bytes >= 1024 * 1024 {
+                                format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+                            } else {
+                                format!("{} KB", (bytes / 1024).max(1))
+                            };
+                            let id = self.next_local_msg_id;
+                            self.next_local_msg_id += 1;
+                            let now = Utc::now().timestamp();
+                            let msg = ChatMessage {
+                                id,
+                                chat_id,
+                                sender_id: self.me.id,
+                                sender_name: self.me.display_name.clone(),
+                                outgoing: true,
+                                text: self.composer_text.clone(),
+                                timestamp: now,
+                                edited: false,
+                                read: true,
+                                pinned: false,
+                                silent: self.silent_send,
+                                views: None,
+                                reply_to_id: None,
+                                reply_preview: None,
+                                forwarded_from: None,
+                                media: Some(MediaAttachment::Document {
+                                    file_name: file_name.clone(),
+                                    size_label,
+                                    mime: "application/octet-stream".into(),
+                                    local_path: Some(path),
+                                }),
+                                reactions: vec![],
+                                deleted_in_vault: false,
+                            };
+                            self.histories.entry(chat_id).or_default().push(msg);
+                            if let Some(d) = self.dialogs.iter_mut().find(|d| d.id == chat_id) {
+                                d.last_message_preview = format!("📎 {file_name}");
+                                d.last_message_time = now;
+                            }
+                            self.composer_text.clear();
+                        }
+                    }
+                }
+            }
+            Message::StartReply(msg_id) => {
+                self.editing_msg_id = None;
+                self.reply_to_id = Some(msg_id);
+            }
+            Message::CancelReplyOrEdit => {
+                self.reply_to_id = None;
+                self.editing_msg_id = None;
+            }
+            Message::StartEdit(msg_id) => {
+                if let Some(chat_id) = self.selected_chat_id {
+                    if let Some(m) = self
+                        .histories
+                        .get(&chat_id)
+                        .and_then(|list| list.iter().find(|m| m.id == msg_id))
+                    {
+                        self.reply_to_id = None;
+                        self.editing_msg_id = Some(msg_id);
+                        self.composer_text = m.text.clone();
+                    }
+                }
+            }
+            Message::DeleteMessage(msg_id) => {
+                if let Some(chat_id) = self.selected_chat_id {
+                    let chat_title = self.chat_title(chat_id);
+                    let mut vault_capture: Option<(i32, String, String)> = None;
+                    if let Some(list) = self.histories.get_mut(&chat_id) {
+                        if let Some(pos) = list.iter().position(|m| m.id == msg_id) {
+                            if self.settings.privacy.anti_delete_vault {
+                                let captured = &list[pos];
+                                vault_capture = Some((
+                                    captured.id,
+                                    captured.sender_name.clone(),
+                                    captured.text.clone(),
+                                ));
+                                list[pos].deleted_in_vault = true;
+                            } else {
+                                list.remove(pos);
+                            }
+                        }
+                    }
+                    if let Some((mid, sender, orig)) = vault_capture {
+                        self.record_vault(chat_id, &chat_title, mid, &sender, &orig, "deleted");
+                    }
+                    if self.is_live() {
+                        let _ = self.cmd_tx.send(TelegramCommand::DeleteMessage {
+                            chat_id,
+                            message_id: msg_id,
+                            revoke: true,
+                        });
+                    }
+                }
+            }
+            Message::PinMessage(msg_id) => {
+                if let Some(chat_id) = self.selected_chat_id {
+                    let preview = self
+                        .histories
+                        .get(&chat_id)
+                        .and_then(|l| l.iter().find(|m| m.id == msg_id))
+                        .map(|m| m.text.clone());
+                    if let (Some(p), Some(d)) =
+                        (preview, self.dialogs.iter_mut().find(|d| d.id == chat_id))
+                    {
+                        d.pinned_message_preview = Some(p);
+                    }
+                    if self.is_live() {
+                        let _ = self.cmd_tx.send(TelegramCommand::PinMessage {
+                            chat_id,
+                            message_id: msg_id,
+                        });
+                    }
+                }
+            }
+            Message::ToggleReaction(msg_id, emoji) => {
+                if let Some(chat_id) = self.selected_chat_id {
+                    if let Some(list) = self.histories.get_mut(&chat_id) {
+                        if let Some(m) = list.iter_mut().find(|m| m.id == msg_id) {
+                            if let Some(r) = m.reactions.iter_mut().find(|r| r.emoji == emoji) {
+                                if r.chosen {
+                                    r.chosen = false;
+                                    r.count = r.count.saturating_sub(1);
+                                } else {
+                                    r.chosen = true;
+                                    r.count += 1;
+                                }
+                            } else {
+                                m.reactions.push(ReactionCount {
+                                    emoji: emoji.clone(),
+                                    count: 1,
+                                    chosen: true,
+                                });
+                            }
+                            m.reactions.retain(|r| r.count > 0);
+                        }
+                    }
+                    if self.is_live() {
+                        let _ = self.cmd_tx.send(TelegramCommand::SendReaction {
+                            chat_id,
+                            message_id: msg_id,
+                            emoji,
+                        });
+                    }
+                }
+            }
+            Message::VotePoll(msg_id, opt_idx) => {
+                if let Some(chat_id) = self.selected_chat_id {
+                    if let Some(list) = self.histories.get_mut(&chat_id) {
+                        if let Some(m) = list.iter_mut().find(|m| m.id == msg_id) {
+                            if let Some(MediaAttachment::Poll {
+                                options,
+                                total_voters,
+                                ..
+                            }) = m.media.as_mut()
+                            {
+                                let prev = options.iter().position(|o| o.chosen);
+                                if prev != Some(opt_idx) {
+                                    if let Some(p) = prev {
+                                        options[p].chosen = false;
+                                        options[p].votes = options[p].votes.saturating_sub(1);
+                                        *total_voters = total_voters.saturating_sub(1);
+                                    }
+                                    if let Some(opt) = options.get_mut(opt_idx) {
+                                        opt.chosen = true;
+                                        opt.votes += 1;
+                                        *total_voters += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Message::ToggleMuteChat(chat_id) => {
+                if let Some(d) = self.dialogs.iter_mut().find(|d| d.id == chat_id) {
+                    d.muted = !d.muted;
+                }
+            }
+            Message::TogglePinChat(chat_id) => {
+                if let Some(d) = self.dialogs.iter_mut().find(|d| d.id == chat_id) {
+                    d.pinned = !d.pinned;
+                }
+            }
+            Message::ToggleArchiveChat(chat_id) => {
+                if let Some(d) = self.dialogs.iter_mut().find(|d| d.id == chat_id) {
+                    d.archived = !d.archived;
+                }
+            }
+            Message::CreateNewGroup => {
+                self.drawer_open = false;
+                let id = 900 + self.dialogs.len() as i64;
+                let now = Utc::now().timestamp();
+                self.dialogs.push(DialogItem {
+                    id,
+                    title: "New Rust Group".into(),
+                    username: None,
+                    phone: None,
+                    bio: Some("Created with Telegram-Rust".into()),
+                    kind: ChatKind::Group,
+                    verified: false,
+                    online: false,
+                    status_text: "1 member".into(),
+                    member_count: Some(1),
+                    unread_count: 0,
+                    pinned: false,
+                    muted: false,
+                    archived: false,
+                    last_message_preview: "Group created".into(),
+                    last_message_sender: None,
+                    last_message_time: now,
+                    last_message_outgoing: true,
+                    last_message_read: true,
+                    pinned_message_preview: None,
+                    avatar_initials: "NG".into(),
+                    custom_folders: vec![],
+                });
+                self.selected_chat_id = Some(id);
+            }
+            Message::CreateNewChannel => {
+                self.drawer_open = false;
+                let id = 950 + self.dialogs.len() as i64;
+                let now = Utc::now().timestamp();
+                self.dialogs.push(DialogItem {
+                    id,
+                    title: "New Broadcast Channel".into(),
+                    username: None,
+                    phone: None,
+                    bio: Some("Broadcast channel created in Telegram-Rust".into()),
+                    kind: ChatKind::Channel,
+                    verified: false,
+                    online: false,
+                    status_text: "1 subscriber".into(),
+                    member_count: Some(1),
+                    unread_count: 0,
+                    pinned: false,
+                    muted: false,
+                    archived: false,
+                    last_message_preview: "Channel created".into(),
+                    last_message_sender: None,
+                    last_message_time: now,
+                    last_message_outgoing: true,
+                    last_message_read: true,
+                    pinned_message_preview: None,
+                    avatar_initials: "NC".into(),
+                    custom_folders: vec![],
+                });
+                self.selected_chat_id = Some(id);
+            }
+
+            // Theme & Deep Customization
+            Message::SelectThemePreset(preset) => {
+                self.settings.customization.preset = preset;
+                self.settings.customization.custom_palette_override = None;
+                self.persist_settings();
+            }
+            Message::ToggleQuickNightMode => {
+                let next = if self.settings.customization.preset.is_dark() {
+                    ThemePreset::DayClassic
+                } else {
+                    ThemePreset::Tinted
+                };
+                self.settings.customization.preset = next;
+                self.settings.customization.custom_palette_override = None;
+                self.persist_settings();
+            }
+            Message::SelectAccentColor(accent) => {
+                self.settings.customization.custom_accent = accent;
+                self.settings.customization.custom_palette_override = None;
+                if let Some(c) = accent {
+                    self.custom_accent_hex = c.to_hex();
+                }
+                self.persist_settings();
+            }
+            Message::CustomAccentHexChanged(s) => self.custom_accent_hex = s,
+            Message::ApplyCustomAccentHex => {
+                if let Some(rgba) = Rgba::from_hex(&self.custom_accent_hex) {
+                    self.settings.customization.custom_accent = Some(rgba);
+                    self.settings.customization.custom_palette_override = None;
+                    self.persist_settings();
+                    self.show_toast(format!("Applied custom accent {}", rgba.to_hex()), false);
+                } else {
+                    self.show_toast("Invalid hex color (use #RRGGBB)", true);
+                }
+            }
+            Message::BubbleRadiusChanged(r) => {
+                self.settings.customization.bubble_radius = r;
+                self.persist_settings();
+            }
+            Message::FontSizeChanged(s) => {
+                self.settings.customization.font_size = s;
+                self.persist_settings();
+            }
+            Message::SelectDensity(d) => {
+                self.settings.customization.density = d;
+                self.persist_settings();
+            }
+            Message::SelectWallpaper(w) => {
+                self.settings.customization.wallpaper = w;
+                self.persist_settings();
+            }
+            Message::SelectFolderLayout(l) => {
+                self.settings.customization.folder_layout = l;
+                self.persist_settings();
+            }
+            Message::ImportThemeFile => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Telegram Theme", &["json", "tdesktop-theme", "tdesktop-palette"])
+                    .pick_file()
+                {
+                    let ext = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("")
+                        .to_lowercase();
+                    if ext == "json" {
+                        match std::fs::read_to_string(&path)
+                            .ok()
+                            .and_then(|s| tg_theme::CustomizationConfig::import_json(&s).ok())
+                        {
+                            Some(cfg) => {
+                                self.settings.customization = cfg;
+                                self.persist_settings();
+                                self.show_toast("Imported custom theme JSON!", false);
+                            }
+                            None => self.show_toast("Invalid theme JSON file", true),
+                        }
+                    } else {
+                        let mut pal = self.settings.customization.resolved_palette();
+                        match pal.apply_tdesktop_file(&path) {
+                            Ok(()) => {
+                                self.settings.customization.custom_palette_override = Some(pal);
+                                self.persist_settings();
+                                self.show_toast("Applied .tdesktop-theme palette!", false);
+                            }
+                            Err(e) => self.show_toast(format!("Theme error: {e}"), true),
+                        }
+                    }
+                }
+            }
+            Message::ExportThemeFile => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_file_name("telegram-rust-theme.json")
+                    .save_file()
+                {
+                    match self
+                        .settings
+                        .customization
+                        .export_json()
+                        .and_then(|j| std::fs::write(&path, j).map_err(tg_theme::ThemeError::Io))
+                    {
+                        Ok(()) => self.show_toast("Theme exported to JSON!", false),
+                        Err(e) => self.show_toast(format!("Export failed: {e}"), true),
+                    }
+                }
+            }
+
+            // Language & Regional
+            Message::SelectLanguage(lang) => {
+                self.settings.language = lang;
+                self.i18n.set_language(lang);
+                self.settings.use_jalali_calendar = self.i18n.use_jalali_calendar;
+                self.settings.use_persian_digits = self.i18n.use_persian_digits;
+                self.persist_settings();
+            }
+            Message::ToggleJalaliCalendar(v) => {
+                self.settings.use_jalali_calendar = v;
+                self.i18n.use_jalali_calendar = v;
+                self.persist_settings();
+            }
+            Message::TogglePersianDigits(v) => {
+                self.settings.use_persian_digits = v;
+                self.i18n.use_persian_digits = v;
+                self.persist_settings();
+            }
+            Message::ToggleAutoRtl(v) => {
+                self.settings.auto_rtl = v;
+                self.i18n.auto_rtl = v;
+                self.persist_settings();
+            }
+            Message::ImportLanguagePack => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Language Pack JSON", &["json"])
+                    .pick_file()
+                {
+                    match self.i18n.load_pack_from_file(&path) {
+                        Ok(()) => self.show_toast("Loaded custom language pack!", false),
+                        Err(e) => self.show_toast(format!("Language pack error: {e}"), true),
+                    }
+                }
+            }
+            Message::ExportLanguagePack => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_file_name(format!("lang-{}.json", self.settings.language.code()))
+                    .save_file()
+                {
+                    let pack = self.i18n.export_current_pack();
+                    match serde_json::to_string_pretty(&pack)
+                        .ok()
+                        .and_then(|s| std::fs::write(&path, s).ok())
+                    {
+                        Some(()) => self.show_toast("Exported language pack JSON!", false),
+                        None => self.show_toast("Failed to export language pack", true),
+                    }
+                }
+            }
+
+            // Privacy & Power
+            Message::ToggleGhostMode(v) => {
+                self.settings.privacy.ghost_mode = v;
+                self.persist_settings();
+            }
+            Message::ToggleAntiDeleteVault(v) => {
+                self.settings.privacy.anti_delete_vault = v;
+                self.persist_settings();
+            }
+            Message::ToggleReadReceipts(v) => {
+                self.settings.privacy.send_read_receipts = v;
+                self.persist_settings();
+            }
+            Message::ToggleTypingStatus(v) => {
+                self.settings.privacy.send_typing_status = v;
+                self.persist_settings();
+            }
+
+            // Live MTProto 2.0 Auth
+            Message::ApiIdChanged(v) => {
+                self.settings.api_id = v;
+                self.persist_settings();
+            }
+            Message::ApiHashChanged(v) => {
+                self.settings.api_hash = v;
+                self.persist_settings();
+            }
+            Message::PhoneChanged(v) => {
+                self.settings.last_phone = v;
+                self.persist_settings();
+            }
+            Message::LoginCodeChanged(v) => self.login_code = v,
+            Message::Password2FAChanged(v) => self.password_2fa = v,
+            Message::ConnectLiveMtProto => {
+                let Ok(api_id) = self.settings.api_id.trim().parse::<i32>() else {
+                    self.show_toast("Enter a valid numeric Telegram API ID from my.telegram.org", true);
+                    return Task::none();
+                };
+                if self.settings.api_hash.trim().is_empty() {
+                    self.show_toast("Enter your Telegram API Hash from my.telegram.org", true);
+                    return Task::none();
+                }
+                let session_path = self
+                    .store
+                    .as_ref()
+                    .map(|s| s.session_path(&self.settings.active_account))
+                    .unwrap_or_else(|| LocalStore::default_data_dir().join("session_default.sqlite"));
+                let _ = self.cmd_tx.send(TelegramCommand::Connect {
+                    api_id,
+                    api_hash: self.settings.api_hash.trim().to_string(),
+                    session_path,
+                    proxy: self.settings.proxy.clone(),
+                    lang_code: self.settings.language.code().to_string(),
+                });
+            }
+            Message::RequestLoginCode => {
+                let phone = self.settings.last_phone.trim().to_string();
+                if phone.is_empty() {
+                    self.show_toast("Enter your phone number in international format (+98...)", true);
+                } else {
+                    let _ = self.cmd_tx.send(TelegramCommand::RequestLoginCode { phone });
+                }
+            }
+            Message::SubmitLoginCode => {
+                let code = self.login_code.trim().to_string();
+                let _ = self.cmd_tx.send(TelegramCommand::SubmitLoginCode { code });
+            }
+            Message::Submit2FAPassword => {
+                let pw = self.password_2fa.clone();
+                let _ = self
+                    .cmd_tx
+                    .send(TelegramCommand::Submit2FAPassword { password: pw });
+            }
+            Message::StartQrLogin => {
+                let _ = self.cmd_tx.send(TelegramCommand::StartQrLogin);
+            }
+            Message::SwitchToDemoMode => {
+                let _ = self.cmd_tx.send(TelegramCommand::Disconnect);
+                let demo = build_demo_dataset();
+                self.auth_stage = AuthStage::Demo;
+                self.me = demo.me;
+                self.dialogs = demo.dialogs;
+                self.histories = demo.histories;
+                self.selected_chat_id = self.dialogs.first().map(|d| d.id);
+                self.qr_data = None;
+            }
+            Message::SignOutLive => {
+                let _ = self.cmd_tx.send(TelegramCommand::SignOut);
+                self.qr_data = None;
+            }
+
+            // Proxy & Advanced
+            Message::SelectProxyKind(kind) => {
+                self.settings.proxy.kind = kind;
+                self.persist_settings();
+            }
+            Message::ProxyHostChanged(v) => self.settings.proxy.host = v,
+            Message::ProxyPortChanged(v) => {
+                self.proxy_port_str = v.clone();
+                if let Ok(port) = v.parse::<u16>() {
+                    self.settings.proxy.port = port;
+                }
+            }
+            Message::ProxyUserChanged(v) => self.settings.proxy.username = v,
+            Message::ProxyPassChanged(v) => self.settings.proxy.password = v,
+            Message::ApplyProxySettings => {
+                self.persist_settings();
+                self.show_toast("Proxy configuration saved!", false);
+            }
+            Message::ClearLocalCache => {
+                if let Some(store) = &self.store {
+                    let _ = store.clear_cache();
+                }
+                self.drafts.clear();
+                self.show_toast("Local cache & drafts vacuumed!", false);
+            }
+
+            // Raw Telegram TL API Explorer
+            Message::RawResolveInputChanged(v) => self.raw_resolve_input = v,
+            Message::InvokeRawPing => {
+                let _ = self.cmd_tx.send(TelegramCommand::InvokeRawPing);
+            }
+            Message::InvokeRawGetConfig => {
+                let _ = self.cmd_tx.send(TelegramCommand::InvokeRawGetConfig);
+            }
+            Message::InvokeRawResolve => {
+                let _ = self.cmd_tx.send(TelegramCommand::ResolveUsername {
+                    username: self.raw_resolve_input.clone(),
+                });
+            }
+        }
+        Task::none()
+    }
+
+    fn handle_mtproto_event(&mut self, event: TelegramEvent) {
+        match event {
+            TelegramEvent::AuthStageChanged(stage) => {
+                if let AuthStage::AwaitingQr { ref login_url, .. } = stage {
+                    self.qr_data = qr_code::Data::new(login_url).ok();
+                } else {
+                    self.qr_data = None;
+                }
+                if let AuthStage::Authorized(ref profile) = stage {
+                    self.me = profile.clone();
+                    self.show_toast("Connected to live Telegram MTProto 2.0!", false);
+                }
+                if matches!(stage, AuthStage::AwaitingPhone) && !self.settings.last_phone.trim().is_empty() {
+                    let _ = self.cmd_tx.send(TelegramCommand::RequestLoginCode {
+                        phone: self.settings.last_phone.trim().to_string(),
+                    });
+                }
+                self.auth_stage = stage;
+            }
+            TelegramEvent::DialogsLoaded(dialogs) => {
+                self.dialogs = dialogs;
+                if let Some(first) = self.dialogs.first() {
+                    let id = first.id;
+                    self.selected_chat_id = Some(id);
+                    let _ = self.cmd_tx.send(TelegramCommand::LoadHistory {
+                        chat_id: id,
+                        limit: 60,
+                    });
+                }
+            }
+            TelegramEvent::HistoryLoaded { chat_id, messages } => {
+                self.histories.insert(chat_id, messages);
+            }
+            TelegramEvent::MessageIncoming(msg) => {
+                let chat_id = msg.chat_id;
+                if let Some(d) = self.dialogs.iter_mut().find(|d| d.id == chat_id) {
+                    d.last_message_preview = msg.text.clone();
+                    d.last_message_time = msg.timestamp;
+                    d.last_message_outgoing = msg.outgoing;
+                    if self.selected_chat_id != Some(chat_id) && !msg.outgoing {
+                        d.unread_count += 1;
+                    }
+                }
+                self.histories.entry(chat_id).or_default().push(msg);
+            }
+            TelegramEvent::MessageEdited(edited) => {
+                let chat_title = self.chat_title(edited.chat_id);
+                let mut vault_capture: Option<(i32, String, String)> = None;
+                let edited_chat_id = edited.chat_id;
+                if let Some(list) = self.histories.get_mut(&edited_chat_id) {
+                    if let Some(m) = list.iter_mut().find(|m| m.id == edited.id) {
+                        if self.settings.privacy.anti_delete_vault {
+                            vault_capture =
+                                Some((m.id, m.sender_name.clone(), m.text.clone()));
+                        }
+                        *m = edited;
+                    }
+                }
+                if let Some((mid, sender, orig)) = vault_capture {
+                    self.record_vault(
+                        edited_chat_id,
+                        &chat_title,
+                        mid,
+                        &sender,
+                        &orig,
+                        "edited",
+                    );
+                }
+            }
+            TelegramEvent::MessageDeleted {
+                chat_id,
+                message_ids,
+            } => {
+                let ids: Vec<i64> = match chat_id {
+                    Some(cid) => vec![cid],
+                    None => self.histories.keys().copied().collect(),
+                };
+                for cid in ids {
+                    let title = self.chat_title(cid);
+                    let mut captured = Vec::new();
+                    if let Some(list) = self.histories.get_mut(&cid) {
+                        for m in list.iter_mut() {
+                            if message_ids.contains(&m.id) {
+                                if self.settings.privacy.anti_delete_vault {
+                                    captured.push((m.id, m.sender_name.clone(), m.text.clone()));
+                                    m.deleted_in_vault = true;
+                                }
+                            }
+                        }
+                        if !self.settings.privacy.anti_delete_vault {
+                            list.retain(|m| !message_ids.contains(&m.id));
+                        }
+                    }
+                    for (mid, sender, txt) in captured {
+                        self.record_vault(cid, &title, mid, &sender, &txt, "deleted");
+                    }
+                }
+            }
+            TelegramEvent::RawApiResponse { method, output } => {
+                self.raw_api_output = format!(">>> {method}\n\n{output}");
+            }
+            TelegramEvent::Toast { message, is_error } => {
+                self.show_toast(message, is_error);
+            }
+        }
+    }
+
+    fn chat_title(&self, chat_id: i64) -> String {
+        self.dialogs
+            .iter()
+            .find(|d| d.id == chat_id)
+            .map(|d| d.title.clone())
+            .unwrap_or_else(|| format!("Chat #{chat_id}"))
+    }
+
+    fn save_chat_draft(&mut self, chat_id: i64, text: &str) {
+        if text.trim().is_empty() {
+            self.drafts.remove(&chat_id);
+        } else {
+            self.drafts.insert(chat_id, text.to_string());
+        }
+        if let Some(store) = &self.store {
+            let _ = store.save_draft(chat_id, text);
+        }
+    }
+
+    fn record_vault(
+        &mut self,
+        chat_id: i64,
+        chat_title: &str,
+        message_id: i32,
+        sender_name: &str,
+        original_text: &str,
+        event_kind: &str,
+    ) {
+        if let Some(store) = &self.store {
+            let _ = store.record_vault_entry(
+                chat_id,
+                chat_title,
+                message_id,
+                sender_name,
+                original_text,
+                event_kind,
+            );
+            self.vault_entries = store.list_vault_entries(120);
+        } else {
+            self.vault_entries.insert(
+                0,
+                VaultEntry {
+                    id: self.vault_entries.len() as i64 + 1,
+                    chat_id,
+                    chat_title: chat_title.to_string(),
+                    message_id,
+                    sender_name: sender_name.to_string(),
+                    original_text: original_text.to_string(),
+                    event_kind: event_kind.to_string(),
+                    captured_at: Utc::now().timestamp(),
+                },
+            );
+        }
+    }
+
+    fn view(&self) -> Element<'_, Message> {
+        let palette = self.settings.customization.resolved_palette();
+        let rtl = self.i18n.is_rtl();
+
+        let selected_dialog = self
+            .selected_chat_id
+            .and_then(|id| self.dialogs.iter().find(|d| d.id == id));
+        let empty_msgs: &[ChatMessage] = &[];
+        let messages = self
+            .selected_chat_id
+            .and_then(|id| self.histories.get(&id).map(Vec::as_slice))
+            .unwrap_or(empty_msgs);
+
+        let reply_target = self
+            .reply_to_id
+            .and_then(|rid| messages.iter().find(|m| m.id == rid));
+        let edit_target = self
+            .editing_msg_id
+            .and_then(|eid| messages.iter().find(|m| m.id == eid));
+
+        let show_rail = self.settings.customization.folder_layout == FolderLayout::LeftRail;
+
+        let sidebar_pane = sidebar::sidebar_view(
+            &palette,
+            &self.i18n,
+            &self.dialogs,
+            &self.drafts,
+            &self.active_folder,
+            self.settings.customization.folder_layout,
+            self.selected_chat_id,
+            &self.search_query,
+            &self.auth_stage,
+            self.settings.customization.sidebar_width,
+            self.settings.customization.show_chat_avatars,
+        );
+
+        let chat_pane = chat::chat_view(
+            &palette,
+            &self.settings.customization,
+            &self.i18n,
+            selected_dialog,
+            messages,
+            &self.composer_text,
+            reply_target,
+            edit_target,
+            self.silent_send,
+            self.show_emoji_picker,
+            self.chat_search_open,
+            &self.chat_search_query,
+            self.info_panel_open,
+            self.settings.privacy.ghost_mode,
+        );
+
+        // Full RTL/LTR 4-pane mirroring!
+        let mut main_row = Row::new().width(Length::Fill).height(Length::Fill);
+
+        if rtl {
+            if self.info_panel_open {
+                if let Some(d) = selected_dialog {
+                    main_row = main_row.push(info_panel::info_panel_view(
+                        &palette,
+                        &self.i18n,
+                        d,
+                        messages,
+                        self.info_media_tab,
+                    ));
+                }
+            }
+            main_row = main_row.push(chat_pane).push(sidebar_pane);
+            if show_rail {
+                main_row = main_row.push(rail::folder_rail_view(
+                    &palette,
+                    &self.i18n,
+                    &self.dialogs,
+                    &self.active_folder,
+                    self.settings.privacy.ghost_mode,
+                    self.vault_entries.len(),
+                ));
+            }
+        } else {
+            if show_rail {
+                main_row = main_row.push(rail::folder_rail_view(
+                    &palette,
+                    &self.i18n,
+                    &self.dialogs,
+                    &self.active_folder,
+                    self.settings.privacy.ghost_mode,
+                    self.vault_entries.len(),
+                ));
+            }
+            main_row = main_row.push(sidebar_pane).push(chat_pane);
+            if self.info_panel_open {
+                if let Some(d) = selected_dialog {
+                    main_row = main_row.push(info_panel::info_panel_view(
+                        &palette,
+                        &self.i18n,
+                        d,
+                        messages,
+                        self.info_media_tab,
+                    ));
+                }
+            }
+        }
+
+        let mut layers = Stack::new()
+            .push(main_row)
+            .width(Length::Fill)
+            .height(Length::Fill);
+
+        if self.drawer_open {
+            layers = layers.push(modals::navigation_drawer(
+                &palette,
+                &self.i18n,
+                &self.me,
+                self.settings.privacy.ghost_mode,
+                self.vault_entries.len(),
+            ));
+        }
+
+        if let Some(tab) = self.settings_open {
+            let data_dir_label = self
+                .store
+                .as_ref()
+                .map(|s| s.data_dir().display().to_string())
+                .unwrap_or_else(|| "In-Memory".into());
+            layers = layers.push(modals::settings_modal(
+                &palette,
+                &self.i18n,
+                tab,
+                &self.settings,
+                &self.auth_stage,
+                self.qr_data.as_ref(),
+                &self.login_code,
+                &self.password_2fa,
+                &self.custom_accent_hex,
+                &self.proxy_port_str,
+                &self.raw_resolve_input,
+                &self.raw_api_output,
+                current_process_rss_mb(),
+                &data_dir_label,
+            ));
+        }
+
+        if self.vault_open {
+            layers = layers.push(modals::vault_modal(
+                &palette,
+                &self.i18n,
+                &self.vault_entries,
+            ));
+        }
+
+        if let Some((msg, is_error)) = &self.toast {
+            let bg = if *is_error {
+                palette.danger
+            } else {
+                palette.accent
+            };
+            let toast_pill = container(
+                row![
+                    text(msg.clone())
+                        .size(12.5)
+                        .color(to_color(Rgba::rgb(255, 255, 255))),
+                    button(text("✕").size(12).color(to_color(Rgba::rgb(255, 255, 255))))
+                        .padding([2, 6])
+                        .style(move |_, _| iced::widget::button::Style {
+                            background: None,
+                            text_color: iced::Color::WHITE,
+                            ..Default::default()
+                        })
+                        .on_press(Message::DismissToast),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            )
+            .padding([8, 16])
+            .style(move |_| pill_badge_style(bg, 18.0));
+
+            layers = layers.push(
+                container(toast_pill)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(iced::alignment::Horizontal::Center)
+                    .align_y(iced::alignment::Vertical::Bottom)
+                    .padding(24),
+            );
+        }
+
+        layers.into()
+    }
+}
+
+/// Read live process resident memory (RSS) in MiB on Linux (zero dependencies).
+fn current_process_rss_mb() -> f64 {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(statm) = std::fs::read_to_string("/proc/self/statm") {
+            if let Some(rss_pages) = statm
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                return (rss_pages * 4096) as f64 / (1024.0 * 1024.0);
+            }
+        }
+    }
+    0.0
+}

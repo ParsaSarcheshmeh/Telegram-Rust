@@ -1,0 +1,13 @@
+{
+  "code": "fa",
+  "name": "فارسی (ایران)",
+  "rtl": true,
+  "strings": {
+    "app.name": "تلگرام راست",
+    "nav.all_chats": "همه گفتگوها",
+    "nav.saved_messages": "پیام‌های ذخیره‌شده",
+    "nav.ghost_mode": "حالت روح",
+    "nav.vault": "خزانه ضدحذف",
+    "chat.type_message": "پیامی بنویسید..."
+  }
+}
