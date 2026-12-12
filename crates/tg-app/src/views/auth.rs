@@ -330,22 +330,16 @@ pub fn sign_in_view<'a>(
                 .width(Length::Fill)
                 .padding([10, 14]);
 
-                let code_input = text_input("+98", country_code)
+                let code_input = text_input("+Code", country_code)
                     .on_input(Message::CountryCodeChanged)
                     .width(Length::Fixed(86.0))
                     .padding([11, 12])
                     .size(15)
                     .style(telegram_input_style(palette, 10.0));
 
-                let local_placeholder = match selected_country.map(|c| c.iso) {
-                    Some("IR") => "912 345 6789 (or 0912...)",
-                    Some("US") | Some("CA") => "415 555 0194",
-                    Some("GB") => "7700 900123",
-                    _ => "Phone number",
-                };
+                let local_placeholder = i18n.t("signin.phone_local");
 
                 let phone_input = text_input(local_placeholder, &settings.last_phone)
-                    .secure(settings.privacy.hide_sensitive_info)
                     .on_input(Message::PhoneChanged)
                     .on_submit(Message::ConnectLiveMtProto)
                     .padding([11, 14])
@@ -354,20 +348,15 @@ pub fn sign_in_view<'a>(
 
                 let (preview_str, preview_col) = if settings.last_phone.trim().is_empty() {
                     (
-                        format!(
-                            "Country code {} active • Phone input masked for privacy",
-                            country_code
-                        ),
+                        format!("{} ({})", i18n.t("signin.country"), country_code),
                         palette.text_muted,
                     )
                 } else {
                     match normalize_phone_number(country_code, &settings.last_phone) {
-                        Ok(_) => {
-                            let c_label = selected_country
-                                .map(|c| c.to_string())
-                                .unwrap_or_else(|| country_code.to_string());
-                            (format!("✓ Valid {c_label} number (hidden for privacy)"), palette.success)
-                        }
+                        Ok(e164) => (
+                            format!("{} {e164}", i18n.t("signin.will_send_to")),
+                            palette.success,
+                        ),
                         Err(err) => (err.to_string(), palette.warning),
                     }
                 };

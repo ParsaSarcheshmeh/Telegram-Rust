@@ -2,6 +2,7 @@
 **/*.rs.bk
 *.pdb
 *.session
+*.session.json
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm

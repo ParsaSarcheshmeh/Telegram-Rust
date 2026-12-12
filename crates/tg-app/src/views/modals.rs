@@ -469,8 +469,7 @@ fn account_tab<'a>(
         )
         .push(text(i18n.t("auth.phone")).size(12).color(to_color(palette.text_secondary)))
         .push(
-            text_input("Phone number (masked)", &settings.last_phone)
-                .secure(settings.privacy.hide_sensitive_info)
+            text_input(i18n.t("signin.phone_local"), &settings.last_phone)
                 .on_input(Message::PhoneChanged)
                 .padding([8, 12])
                 .style(telegram_input_style(palette, 10.0)),

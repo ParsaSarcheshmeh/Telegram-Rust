@@ -1221,8 +1221,6 @@ impl TelegramApp {
                 }
                 match self.e2e_stage {
                     0 => {
-                        // Exercise phone normalization preview on the Sign-In screen
-                        self.settings.last_phone = "0912 345 6789".into();
                         self.e2e_stage = 1;
                     }
                     1 => {
