@@ -1,15 +1,19 @@
-//! Live Telegram MTProto 2.0 background actor built on `grammers-client 0.12`.
+//! Full Production Live Telegram MTProto 2.0 Engine built on `grammers-client 0.12`.
 //!
-//! Features:
-//! - Full MTProto 2.0 connection pool with SOCKS5/HTTP proxy support
-//! - SQLite session persistence (`grammers_session::storages::SqliteSession`)
-//! - Phone + Login Code + 2FA SRP Password + QR Code Login (`auth.exportLoginToken`)
-//! - Full Dialogs, History, Send, Reply, Edit, Delete, Pin, Reactions, File Upload
-//! - Ghost Mode aware Read Receipts
-//! - Real-time UpdateStream (`NewMessage`, `MessageEdited`, `MessageDeleted`)
-//! - Direct raw TL API invocations (`Ping`, `help.getConfig`, `contacts.resolveUsername`, etc.)
+//! Capabilities:
+//! - Full MTProto 2.0 transport with SOCKS5 proxy support and DC migration
+//! - Atomic persistent session (`FileSession`) — auto-reconnects on startup
+//! - Phone + Code + 2FA SRP Password + Automatic Polling QR Code Login (`auth.exportLoginToken`)
+//! - Real Dialogs loading with online statuses, verified badges, read ticks, pinned/archived flags
+//! - Background real Profile Photo downloading into `media_cache/avatars/`
+//! - Real Message History loading with pagination (`offset_id`), reactions, polls, replies, forwards, voice notes
+//! - Automatic background real Photo downloading into `media_cache/photos/` for inline chat rendering
+//! - On-demand Document downloading to `~/Downloads/Telegram-Rust/`
+//! - Global Telegram peer search (`contacts.search`) to message any user/group/channel/bot
+//! - Live MTProto Updates (`NewMessage`, `MessageEdited`, `MessageDeleted`, `UserStatus`, `Typing`, `ReadHistoryOutbox`)
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use base64::Engine as _;
@@ -19,7 +23,7 @@ use grammers_client::message::{InputMessage, InputReactions};
 use grammers_client::peer::Peer;
 use grammers_client::update::Update;
 use grammers_client::{Client, SignInError};
-use grammers_mtsender::{ConnectionParams, SenderPool, SenderPoolRunner, UpdatesConfiguration};
+use grammers_mtsender::{ConnectionParams, InvocationError, SenderPool, SenderPoolRunner, UpdatesConfiguration};
 use grammers_session::types::PeerRef;
 use grammers_tl_types as tl;
 use tokio::sync::mpsc;
@@ -27,16 +31,16 @@ use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
 use crate::session::FileSession;
-
 use crate::types::{
-    AccountProfile, AuthStage, ChatKind, ChatMessage, DialogItem, MediaAttachment,
-    TelegramCommand, TelegramEvent,
+    AccountProfile, AuthStage, ChatKind, ChatMessage, DialogItem, MediaAttachment, PollOption,
+    ReactionCount, TelegramCommand, TelegramEvent,
 };
 
 struct ActiveConnection {
     client: Client,
     api_id: i32,
     api_hash: String,
+    media_cache_dir: PathBuf,
     peer_refs: HashMap<i64, PeerRef>,
     login_token: Option<LoginToken>,
     password_token: Option<PasswordToken>,
@@ -45,7 +49,10 @@ struct ActiveConnection {
 }
 
 /// Spawn the asynchronous MTProto 2.0 actor on the Tokio runtime.
-pub fn spawn_mtproto_actor() -> (mpsc::UnboundedSender<TelegramCommand>, mpsc::UnboundedReceiver<TelegramEvent>) {
+pub fn spawn_mtproto_actor() -> (
+    mpsc::UnboundedSender<TelegramCommand>,
+    mpsc::UnboundedReceiver<TelegramEvent>,
+) {
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<TelegramCommand>();
     let (evt_tx, evt_rx) = mpsc::unbounded_channel::<TelegramEvent>();
 
@@ -58,10 +65,11 @@ pub fn spawn_mtproto_actor() -> (mpsc::UnboundedSender<TelegramCommand>, mpsc::U
                     api_id,
                     api_hash,
                     session_path,
+                    media_cache_dir,
                     proxy,
                     lang_code,
+                    start_qr,
                 } => {
-                    // Tear down any previous connection cleanly
                     if let Some(prev) = active.take() {
                         prev.client.disconnect();
                         prev.runner_task.abort();
@@ -70,6 +78,8 @@ pub fn spawn_mtproto_actor() -> (mpsc::UnboundedSender<TelegramCommand>, mpsc::U
                         }
                     }
 
+                    let _ = std::fs::create_dir_all(media_cache_dir.join("avatars"));
+                    let _ = std::fs::create_dir_all(media_cache_dir.join("photos"));
                     let _ = evt_tx.send(TelegramEvent::AuthStageChanged(AuthStage::Connecting));
 
                     match FileSession::open(&session_path) {
@@ -111,6 +121,7 @@ pub fn spawn_mtproto_actor() -> (mpsc::UnboundedSender<TelegramCommand>, mpsc::U
                                         client,
                                         api_id,
                                         api_hash,
+                                        media_cache_dir,
                                         peer_refs: HashMap::new(),
                                         login_token: None,
                                         password_token: None,
@@ -123,40 +134,47 @@ pub fn spawn_mtproto_actor() -> (mpsc::UnboundedSender<TelegramCommand>, mpsc::U
                                 Ok(false) => {
                                     let updates_task =
                                         spawn_update_listener(client.clone(), updates, evt_tx.clone());
-                                    active = Some(ActiveConnection {
+                                    let mut conn = ActiveConnection {
                                         client,
                                         api_id,
                                         api_hash,
+                                        media_cache_dir,
                                         peer_refs: HashMap::new(),
                                         login_token: None,
                                         password_token: None,
                                         runner_task,
                                         updates_task: Some(updates_task),
-                                    });
-                                    let _ = evt_tx.send(TelegramEvent::AuthStageChanged(
-                                        AuthStage::AwaitingPhone,
-                                    ));
+                                    };
+                                    if start_qr {
+                                        export_qr_login(&mut conn, &evt_tx).await;
+                                    } else {
+                                        let _ = evt_tx.send(TelegramEvent::AuthStageChanged(
+                                            AuthStage::AwaitingPhone,
+                                        ));
+                                    }
+                                    active = Some(conn);
                                 }
                                 Err(e) => {
                                     error!("Authorization check failed: {e}");
                                     runner_task.abort();
                                     let _ = evt_tx.send(TelegramEvent::Toast {
-                                        message: format!("MTProto connection error: {e}"),
+                                        message: format!(
+                                            "Could not reach Telegram DC ({e}). Check your network or configure a SOCKS5 Proxy."
+                                        ),
                                         is_error: true,
                                     });
                                     let _ = evt_tx.send(TelegramEvent::AuthStageChanged(
-                                        AuthStage::Disconnected,
+                                        AuthStage::SignIn,
                                     ));
                                 }
                             }
                         }
                         Err(e) => {
                             let _ = evt_tx.send(TelegramEvent::Toast {
-                                message: format!("Failed to open session SQLite: {e}"),
+                                message: format!("Failed to open session file: {e}"),
                                 is_error: true,
                             });
-                            let _ = evt_tx
-                                .send(TelegramEvent::AuthStageChanged(AuthStage::Disconnected));
+                            let _ = evt_tx.send(TelegramEvent::AuthStageChanged(AuthStage::SignIn));
                         }
                     }
                 }
@@ -174,7 +192,7 @@ pub fn spawn_mtproto_actor() -> (mpsc::UnboundedSender<TelegramCommand>, mpsc::U
                                     AuthStage::AwaitingCode { phone },
                                 ));
                                 let _ = evt_tx.send(TelegramEvent::Toast {
-                                    message: "Login code sent via Telegram!".into(),
+                                    message: "Login code sent to your Telegram app / SMS!".into(),
                                     is_error: false,
                                 });
                             }
@@ -185,6 +203,11 @@ pub fn spawn_mtproto_actor() -> (mpsc::UnboundedSender<TelegramCommand>, mpsc::U
                                 });
                             }
                         }
+                    } else {
+                        let _ = evt_tx.send(TelegramEvent::Toast {
+                            message: "Connect to Telegram first.".into(),
+                            is_error: true,
+                        });
                     }
                 }
 
@@ -221,7 +244,11 @@ pub fn spawn_mtproto_actor() -> (mpsc::UnboundedSender<TelegramCommand>, mpsc::U
                 TelegramCommand::Submit2FAPassword { password } => {
                     if let Some(conn) = active.as_mut() {
                         if let Some(pw_token) = conn.password_token.take() {
-                            match conn.client.check_password(pw_token, password.as_bytes()).await {
+                            match conn
+                                .client
+                                .check_password(pw_token, password.as_bytes())
+                                .await
+                            {
                                 Ok(_user) => {
                                     let profile = fetch_me_profile(&conn.client).await;
                                     let _ = evt_tx.send(TelegramEvent::AuthStageChanged(
@@ -233,7 +260,7 @@ pub fn spawn_mtproto_actor() -> (mpsc::UnboundedSender<TelegramCommand>, mpsc::U
                                     let hint = pw_token.hint().unwrap_or("").to_string();
                                     conn.password_token = Some(pw_token);
                                     let _ = evt_tx.send(TelegramEvent::Toast {
-                                        message: "Invalid 2FA cloud password".into(),
+                                        message: "Incorrect 2FA cloud password".into(),
                                         is_error: true,
                                     });
                                     let _ = evt_tx.send(TelegramEvent::AuthStageChanged(
@@ -251,59 +278,9 @@ pub fn spawn_mtproto_actor() -> (mpsc::UnboundedSender<TelegramCommand>, mpsc::U
                     }
                 }
 
-                TelegramCommand::StartQrLogin => {
+                TelegramCommand::StartQrLogin | TelegramCommand::PollQrLogin => {
                     if let Some(conn) = active.as_mut() {
-                        let req = tl::functions::auth::ExportLoginToken {
-                            api_id: conn.api_id,
-                            api_hash: conn.api_hash.clone(),
-                            except_ids: vec![],
-                        };
-                        match conn.client.invoke(&req).await {
-                            Ok(tl::enums::auth::LoginToken::Token(tok)) => {
-                                let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
-                                    .encode(&tok.token);
-                                let login_url = format!("tg://login?token={encoded}");
-                                let _ = evt_tx.send(TelegramEvent::AuthStageChanged(
-                                    AuthStage::AwaitingQr {
-                                        login_url,
-                                        expires_unix: tok.expires as i64,
-                                    },
-                                ));
-                            }
-                            Ok(tl::enums::auth::LoginToken::Success(_)) => {
-                                let profile = fetch_me_profile(&conn.client).await;
-                                let _ = evt_tx.send(TelegramEvent::AuthStageChanged(
-                                    AuthStage::Authorized(profile),
-                                ));
-                                load_dialogs_into(conn, &evt_tx).await;
-                            }
-                            Ok(tl::enums::auth::LoginToken::MigrateTo(mig)) => {
-                                let import = tl::functions::auth::ImportLoginToken {
-                                    token: mig.token,
-                                };
-                                match conn.client.invoke_in_dc(mig.dc_id, &import).await {
-                                    Ok(_) => {
-                                        let profile = fetch_me_profile(&conn.client).await;
-                                        let _ = evt_tx.send(TelegramEvent::AuthStageChanged(
-                                            AuthStage::Authorized(profile),
-                                        ));
-                                        load_dialogs_into(conn, &evt_tx).await;
-                                    }
-                                    Err(e) => {
-                                        let _ = evt_tx.send(TelegramEvent::Toast {
-                                            message: format!("QR DC migrate error: {e}"),
-                                            is_error: true,
-                                        });
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                let _ = evt_tx.send(TelegramEvent::Toast {
-                                    message: format!("QR login error: {e}"),
-                                    is_error: true,
-                                });
-                            }
-                        }
+                        export_qr_login(conn, &evt_tx).await;
                     }
                 }
 
@@ -313,19 +290,110 @@ pub fn spawn_mtproto_actor() -> (mpsc::UnboundedSender<TelegramCommand>, mpsc::U
                     }
                 }
 
-                TelegramCommand::LoadHistory { chat_id, limit } => {
+                TelegramCommand::LoadHistory {
+                    chat_id,
+                    offset_id,
+                    limit,
+                } => {
                     if let Some(conn) = active.as_ref() {
                         if let Some(&peer_ref) = conn.peer_refs.get(&chat_id) {
+                            let _ = evt_tx.send(TelegramEvent::HistoryLoading { chat_id });
                             let mut iter = conn.client.iter_messages(peer_ref).limit(limit);
-                            let mut msgs = Vec::new();
-                            while let Ok(Some(m)) = iter.next().await {
-                                msgs.push(convert_message(chat_id, &m));
+                            if let Some(oid) = offset_id {
+                                iter = iter.offset_id(oid);
                             }
-                            msgs.reverse();
+                            let mut raw_msgs = Vec::new();
+                            while let Ok(Some(m)) = iter.next().await {
+                                raw_msgs.push(m);
+                            }
+                            let has_more = raw_msgs.len() >= limit;
+                            let mut converted: Vec<ChatMessage> = raw_msgs
+                                .iter()
+                                .map(|m| convert_message(chat_id, m, &conn.media_cache_dir))
+                                .collect();
+
+                            // Resolve reply previews within the fetched batch
+                            let lookup: HashMap<i32, (String, String)> = converted
+                                .iter()
+                                .map(|m| (m.id, (m.sender_name.clone(), m.text.clone())))
+                                .collect();
+                            for m in &mut converted {
+                                if let Some(rid) = m.reply_to_id {
+                                    if let Some(prev) = lookup.get(&rid) {
+                                        m.reply_preview = Some(prev.clone());
+                                    }
+                                }
+                            }
+
+                            // Spawn background downloads for photos in this batch that aren't cached yet
+                            let photos_dir = conn.media_cache_dir.join("photos");
+                            for m in raw_msgs {
+                                if let Some(Media::Photo(photo)) = m.media() {
+                                    let msg_id = m.id();
+                                    let dest = photos_dir.join(format!("{chat_id}_{msg_id}.jpg"));
+                                    if !dest.exists() {
+                                        let c = conn.client.clone();
+                                        let tx = evt_tx.clone();
+                                        tokio::spawn(async move {
+                                            if c.download_media(&photo, &dest).await.is_ok() {
+                                                let _ = tx.send(TelegramEvent::MediaDownloaded {
+                                                    chat_id,
+                                                    message_id: msg_id,
+                                                    path: dest,
+                                                });
+                                            }
+                                        });
+                                    }
+                                }
+                            }
+
+                            converted.reverse();
                             let _ = evt_tx.send(TelegramEvent::HistoryLoaded {
                                 chat_id,
-                                messages: msgs,
+                                messages: converted,
+                                append_older: offset_id.is_some(),
+                                has_more,
                             });
+                        }
+                    }
+                }
+
+                TelegramCommand::SearchGlobal { query } => {
+                    if let Some(conn) = active.as_mut() {
+                        let q = query.trim().to_string();
+                        if q.len() < 2 {
+                            continue;
+                        }
+                        let req = tl::functions::contacts::Search {
+                            bots: false,
+                            broadcasts: false,
+                            q,
+                            limit: 15,
+                        };
+                        if let Ok(tl::enums::contacts::Found::Found(found)) =
+                            conn.client.invoke(&req).await
+                        {
+                            let mut results = Vec::new();
+                            for u in found.users {
+                                let peer = Peer::User(grammers_client::peer::User::from_raw(
+                                    &conn.client,
+                                    u,
+                                ));
+                                if let Some(item) =
+                                    register_search_peer(conn, peer).await
+                                {
+                                    results.push(item);
+                                }
+                            }
+                            for c in found.chats {
+                                let peer = Peer::from_raw(&conn.client, c);
+                                if let Some(item) =
+                                    register_search_peer(conn, peer).await
+                                {
+                                    results.push(item);
+                                }
+                            }
+                            let _ = evt_tx.send(TelegramEvent::GlobalSearchResults(results));
                         }
                     }
                 }
@@ -345,7 +413,7 @@ pub fn spawn_mtproto_actor() -> (mpsc::UnboundedSender<TelegramCommand>, mpsc::U
                             match conn.client.send_message(peer_ref, input).await {
                                 Ok(sent) => {
                                     let _ = evt_tx.send(TelegramEvent::MessageIncoming(
-                                        convert_message(chat_id, &sent),
+                                        convert_message(chat_id, &sent, &conn.media_cache_dir),
                                     ));
                                 }
                                 Err(e) => {
@@ -367,13 +435,21 @@ pub fn spawn_mtproto_actor() -> (mpsc::UnboundedSender<TelegramCommand>, mpsc::U
                 } => {
                     if let Some(conn) = active.as_ref() {
                         if let Some(&peer_ref) = conn.peer_refs.get(&chat_id) {
+                            let _ = evt_tx.send(TelegramEvent::Toast {
+                                message: "Uploading file to Telegram...".into(),
+                                is_error: false,
+                            });
                             match conn.client.upload_file(&path).await {
                                 Ok(uploaded) => {
                                     let is_img = matches!(
-                                        path.extension().and_then(|e| e.to_str()).map(|s| s.to_lowercase()).as_deref(),
+                                        path.extension()
+                                            .and_then(|e| e.to_str())
+                                            .map(|s| s.to_lowercase())
+                                            .as_deref(),
                                         Some("png" | "jpg" | "jpeg" | "webp")
                                     );
-                                    let mut input = InputMessage::new().text(&caption).silent(silent);
+                                    let mut input =
+                                        InputMessage::new().text(&caption).silent(silent);
                                     input = if is_img {
                                         input.photo(uploaded)
                                     } else {
@@ -382,7 +458,11 @@ pub fn spawn_mtproto_actor() -> (mpsc::UnboundedSender<TelegramCommand>, mpsc::U
                                     match conn.client.send_message(peer_ref, input).await {
                                         Ok(sent) => {
                                             let _ = evt_tx.send(TelegramEvent::MessageIncoming(
-                                                convert_message(chat_id, &sent),
+                                                convert_message(
+                                                    chat_id,
+                                                    &sent,
+                                                    &conn.media_cache_dir,
+                                                ),
                                             ));
                                         }
                                         Err(e) => {
@@ -400,6 +480,71 @@ pub fn spawn_mtproto_actor() -> (mpsc::UnboundedSender<TelegramCommand>, mpsc::U
                                     });
                                 }
                             }
+                        }
+                    }
+                }
+
+                TelegramCommand::DownloadDocument {
+                    chat_id,
+                    message_id,
+                    file_name,
+                } => {
+                    if let Some(conn) = active.as_ref() {
+                        if let Some(&peer_ref) = conn.peer_refs.get(&chat_id) {
+                            let c = conn.client.clone();
+                            let tx = evt_tx.clone();
+                            let fallback_dir = conn.media_cache_dir.join("downloads");
+                            tokio::spawn(async move {
+                                let dl_dir = directories::UserDirs::new()
+                                    .and_then(|u| u.download_dir().map(|d| d.join("Telegram-Rust")))
+                                    .unwrap_or(fallback_dir);
+                                let _ = std::fs::create_dir_all(&dl_dir);
+                                let safe_name: String = file_name
+                                    .chars()
+                                    .map(|ch| if ch == '/' || ch == '\\' { '_' } else { ch })
+                                    .collect();
+                                let dest = dl_dir.join(if safe_name.is_empty() {
+                                    format!("file_{message_id}")
+                                } else {
+                                    safe_name
+                                });
+                                let _ = tx.send(TelegramEvent::Toast {
+                                    message: format!("Downloading {}...", dest.display()),
+                                    is_error: false,
+                                });
+                                if let Ok(msgs) = c.get_messages_by_id(peer_ref, &[message_id]).await
+                                {
+                                    if let Some(Some(m)) = msgs.into_iter().next() {
+                                        if let Some(media) = m.media() {
+                                            match c.download_media(&media, &dest).await {
+                                                Ok(()) => {
+                                                    let _ = tx.send(TelegramEvent::MediaDownloaded {
+                                                        chat_id,
+                                                        message_id,
+                                                        path: dest.clone(),
+                                                    });
+                                                    let _ = tx.send(TelegramEvent::Toast {
+                                                        message: format!(
+                                                            "Saved to {}",
+                                                            dest.display()
+                                                        ),
+                                                        is_error: false,
+                                                    });
+                                                    let _ = std::process::Command::new("xdg-open")
+                                                        .arg(&dest)
+                                                        .spawn();
+                                                }
+                                                Err(e) => {
+                                                    let _ = tx.send(TelegramEvent::Toast {
+                                                        message: format!("Download failed: {e}"),
+                                                        is_error: true,
+                                                    });
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            });
                         }
                     }
                 }
@@ -514,7 +659,7 @@ pub fn spawn_mtproto_actor() -> (mpsc::UnboundedSender<TelegramCommand>, mpsc::U
                         let _ = evt_tx.send(TelegramEvent::RawApiResponse {
                             method: "ping".into(),
                             output: format!(
-                                "Not connected to live MTProto yet.\nCompiled TL Schema Layer: {}",
+                                "Sign into a live Telegram account first.\nCompiled TL Schema Layer: {}",
                                 tl::LAYER
                             ),
                         });
@@ -535,22 +680,28 @@ pub fn spawn_mtproto_actor() -> (mpsc::UnboundedSender<TelegramCommand>, mpsc::U
                     } else {
                         let _ = evt_tx.send(TelegramEvent::RawApiResponse {
                             method: "help.getConfig".into(),
-                            output: "Connect to a live Telegram account first to query DC config."
-                                .into(),
+                            output: "Sign into a live Telegram account first.".into(),
                         });
                     }
                 }
 
                 TelegramCommand::ResolveUsername { username } => {
-                    if let Some(conn) = active.as_ref() {
+                    if let Some(conn) = active.as_mut() {
                         let clean = username.trim().trim_start_matches('@');
                         let res = match conn.client.resolve_username(clean).await {
-                            Ok(Some(peer)) => format!(
-                                "Resolved @{clean}\nID: {:?}\nName: {}\nUsername: {:?}",
-                                peer.id(),
-                                peer.name().unwrap_or("(unnamed)"),
-                                peer.username()
-                            ),
+                            Ok(Some(peer)) => {
+                                let summary = format!(
+                                    "Resolved @{clean}\nID: {:?}\nName: {}\nUsername: {:?}",
+                                    peer.id(),
+                                    peer.name().unwrap_or("(unnamed)"),
+                                    peer.username()
+                                );
+                                if let Some(item) = register_search_peer(conn, peer).await {
+                                    let _ = evt_tx
+                                        .send(TelegramEvent::GlobalSearchResults(vec![item]));
+                                }
+                                summary
+                            }
                             Ok(None) => format!("Username @{clean} not found"),
                             Err(e) => format!("Error: {e}"),
                         };
@@ -561,7 +712,7 @@ pub fn spawn_mtproto_actor() -> (mpsc::UnboundedSender<TelegramCommand>, mpsc::U
                     } else {
                         let _ = evt_tx.send(TelegramEvent::RawApiResponse {
                             method: "contacts.resolveUsername".into(),
-                            output: "Connect to a live Telegram account first.".into(),
+                            output: "Sign into a live Telegram account first.".into(),
                         });
                     }
                 }
@@ -575,7 +726,7 @@ pub fn spawn_mtproto_actor() -> (mpsc::UnboundedSender<TelegramCommand>, mpsc::U
                             u.abort();
                         }
                     }
-                    let _ = evt_tx.send(TelegramEvent::AuthStageChanged(AuthStage::Disconnected));
+                    let _ = evt_tx.send(TelegramEvent::AuthStageChanged(AuthStage::SignIn));
                 }
 
                 TelegramCommand::Disconnect => {
@@ -586,13 +737,138 @@ pub fn spawn_mtproto_actor() -> (mpsc::UnboundedSender<TelegramCommand>, mpsc::U
                             u.abort();
                         }
                     }
-                    let _ = evt_tx.send(TelegramEvent::AuthStageChanged(AuthStage::Demo));
                 }
             }
         }
     });
 
     (cmd_tx, evt_rx)
+}
+
+async fn export_qr_login(
+    conn: &mut ActiveConnection,
+    evt_tx: &mpsc::UnboundedSender<TelegramEvent>,
+) {
+    let req = tl::functions::auth::ExportLoginToken {
+        api_id: conn.api_id,
+        api_hash: conn.api_hash.clone(),
+        except_ids: vec![],
+    };
+    match conn.client.invoke(&req).await {
+        Ok(tl::enums::auth::LoginToken::Token(tok)) => {
+            let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&tok.token);
+            let login_url = format!("tg://login?token={encoded}");
+            let _ = evt_tx.send(TelegramEvent::AuthStageChanged(AuthStage::AwaitingQr {
+                login_url,
+                expires_unix: tok.expires as i64,
+            }));
+        }
+        Ok(tl::enums::auth::LoginToken::Success(_)) => {
+            let profile = fetch_me_profile(&conn.client).await;
+            let _ = evt_tx.send(TelegramEvent::AuthStageChanged(AuthStage::Authorized(
+                profile,
+            )));
+            load_dialogs_into(conn, evt_tx).await;
+        }
+        Ok(tl::enums::auth::LoginToken::MigrateTo(mig)) => {
+            let import = tl::functions::auth::ImportLoginToken { token: mig.token };
+            match conn.client.invoke_in_dc(mig.dc_id, &import).await {
+                Ok(_) => {
+                    let profile = fetch_me_profile(&conn.client).await;
+                    let _ = evt_tx.send(TelegramEvent::AuthStageChanged(AuthStage::Authorized(
+                        profile,
+                    )));
+                    load_dialogs_into(conn, evt_tx).await;
+                }
+                Err(InvocationError::Rpc(rpc)) if rpc.name == "SESSION_PASSWORD_NEEDED" => {
+                    prompt_2fa_after_qr(conn, evt_tx).await;
+                }
+                Err(e) => {
+                    let _ = evt_tx.send(TelegramEvent::Toast {
+                        message: format!("QR DC migrate error: {e}"),
+                        is_error: true,
+                    });
+                }
+            }
+        }
+        Err(InvocationError::Rpc(rpc)) if rpc.name == "SESSION_PASSWORD_NEEDED" => {
+            prompt_2fa_after_qr(conn, evt_tx).await;
+        }
+        Err(e) => {
+            let _ = evt_tx.send(TelegramEvent::Toast {
+                message: format!("QR login error: {e}"),
+                is_error: true,
+            });
+        }
+    }
+}
+
+async fn prompt_2fa_after_qr(
+    conn: &mut ActiveConnection,
+    evt_tx: &mpsc::UnboundedSender<TelegramEvent>,
+) {
+    match conn
+        .client
+        .invoke(&tl::functions::account::GetPassword {})
+        .await
+    {
+        Ok(tl::enums::account::Password::Password(pw)) => {
+            let hint = pw.hint.clone().unwrap_or_default();
+            conn.password_token = Some(PasswordToken::new(pw));
+            let _ = evt_tx.send(TelegramEvent::AuthStageChanged(AuthStage::Awaiting2FA {
+                hint,
+            }));
+        }
+        Err(e) => {
+            let _ = evt_tx.send(TelegramEvent::Toast {
+                message: format!("Failed to fetch 2FA info: {e}"),
+                is_error: true,
+            });
+        }
+    }
+}
+
+async fn register_search_peer(conn: &mut ActiveConnection, peer: Peer) -> Option<DialogItem> {
+    let id = peer.id().bare_id()?;
+    if let Ok(Some(pref)) = peer.to_ref().await {
+        conn.peer_refs.insert(id, pref);
+    }
+    let (kind, verified, online, status_text, phone) = extract_peer_meta(&peer);
+    let title = peer.name().unwrap_or("Unknown").to_string();
+    let avatar_file = conn.media_cache_dir.join("avatars").join(format!("{id}.jpg"));
+    let avatar_path = if avatar_file.exists() {
+        Some(avatar_file)
+    } else {
+        None
+    };
+    Some(DialogItem {
+        id,
+        avatar_initials: DialogItem::initials_from_title(&title),
+        avatar_path,
+        title,
+        username: peer.username().map(ToString::to_string),
+        phone,
+        bio: None,
+        kind,
+        verified,
+        online,
+        status_text,
+        member_count: None,
+        unread_count: 0,
+        pinned: false,
+        muted: false,
+        archived: false,
+        last_message_preview: peer
+            .username()
+            .map(|u| format!("@{u}"))
+            .unwrap_or_default(),
+        last_message_sender: None,
+        last_message_time: chrono::Utc::now().timestamp(),
+        last_message_outgoing: false,
+        last_message_read: true,
+        pinned_message_preview: None,
+        custom_folders: vec![],
+    })
 }
 
 async fn fetch_me_profile(client: &Client) -> AccountProfile {
@@ -616,12 +892,59 @@ async fn fetch_me_profile(client: &Client) -> AccountProfile {
     }
 }
 
+fn extract_peer_meta(peer: &Peer) -> (ChatKind, bool, bool, String, Option<String>) {
+    match peer {
+        Peer::User(u) => {
+            let kind = if u.is_self() {
+                ChatKind::SavedMessages
+            } else if u.is_bot() {
+                ChatKind::Bot
+            } else {
+                ChatKind::Private
+            };
+            let (online, status) = if u.is_self() {
+                (true, "cloud storage".into())
+            } else if u.is_bot() {
+                (true, "bot".into())
+            } else {
+                format_user_status(u.status())
+            };
+            (
+                kind,
+                u.verified(),
+                online,
+                status,
+                u.phone().map(ToString::to_string),
+            )
+        }
+        Peer::Group(_) => (ChatKind::Group, false, false, "group".into(), None),
+        Peer::Channel(_) => (ChatKind::Channel, false, false, "channel".into(), None),
+        Peer::Community(_) => (ChatKind::Group, false, false, "community".into(), None),
+    }
+}
+
+fn format_user_status(status: &tl::enums::UserStatus) -> (bool, String) {
+    match status {
+        tl::enums::UserStatus::Online(_) => (true, "online".into()),
+        tl::enums::UserStatus::Recently(_) => (false, "last seen recently".into()),
+        tl::enums::UserStatus::LastWeek(_) => (false, "last seen within a week".into()),
+        tl::enums::UserStatus::LastMonth(_) => (false, "last seen within a month".into()),
+        tl::enums::UserStatus::Offline(_) | tl::enums::UserStatus::Empty => {
+            (false, "offline".into())
+        }
+    }
+}
+
 async fn load_dialogs_into(
     conn: &mut ActiveConnection,
     evt_tx: &mpsc::UnboundedSender<TelegramEvent>,
 ) {
-    let mut iter = conn.client.iter_dialogs().limit(80);
+    let _ = evt_tx.send(TelegramEvent::DialogsLoading);
+    let mut iter = conn.client.iter_dialogs().limit(100);
     let mut list = Vec::new();
+    let mut avatar_jobs: Vec<(i64, Peer)> = Vec::new();
+    let avatars_dir = conn.media_cache_dir.join("avatars");
+
     while let Ok(Some(dialog)) = iter.next().await {
         let peer = &dialog.peer;
         let id = peer.id().bare_id().unwrap_or(0);
@@ -629,68 +952,61 @@ async fn load_dialogs_into(
             conn.peer_refs.insert(id, pref);
         }
 
-        let (kind, verified, online, status_text, phone) = match peer {
-            Peer::User(u) => {
-                let kind = if u.is_self() {
-                    ChatKind::SavedMessages
-                } else if u.is_bot() {
-                    ChatKind::Bot
-                } else {
-                    ChatKind::Private
-                };
-                let status = if u.is_bot() {
-                    "bot".into()
-                } else {
-                    "last seen recently".into()
-                };
-                (
-                    kind,
-                    u.verified(),
-                    false,
-                    status,
-                    u.phone().map(ToString::to_string),
-                )
-            }
-            Peer::Group(_) => (ChatKind::Group, false, false, "group".into(), None),
-            Peer::Channel(_) => (
-                ChatKind::Channel,
-                false,
-                false,
-                "channel".into(),
-                None,
-            ),
-            Peer::Community(_) => (ChatKind::Group, false, false, "community".into(), None),
-        };
-
+        let (kind, verified, online, status_text, phone) = extract_peer_meta(peer);
         let title = if kind == ChatKind::SavedMessages {
             "Saved Messages".to_string()
         } else {
             peer.name().unwrap_or("Unknown").to_string()
         };
 
-        let (unread_count, pinned, archived) = match &dialog.raw {
+        let (unread_count, pinned, archived, read_outbox_max_id) = match &dialog.raw {
             tl::enums::Dialog::Dialog(d) => (
                 d.unread_count.max(0) as u32,
                 d.pinned,
                 d.folder_id == Some(1),
+                d.read_outbox_max_id,
             ),
-            _ => (0, false, false),
+            _ => (0, false, false, 0),
         };
 
-        let (preview, ts, outgoing) = if let Some(m) = &dialog.last_message {
+        let (preview, ts, outgoing, read) = if let Some(m) = &dialog.last_message {
             let txt = if m.text().is_empty() {
-                "[Media]".to_string()
+                match m.media() {
+                    Some(Media::Photo(_)) => "Photo".into(),
+                    Some(Media::Sticker(s)) => format!("{} Sticker", s.emoji()),
+                    Some(Media::Document(d)) => {
+                        d.name().unwrap_or("Document").to_string()
+                    }
+                    Some(Media::Poll(_)) => "Poll".into(),
+                    _ => "Message".into(),
+                }
             } else {
                 m.text().to_string()
             };
-            (txt, m.date().as_second(), m.outgoing())
+            (
+                txt,
+                m.date().as_second(),
+                m.outgoing(),
+                m.id() <= read_outbox_max_id,
+            )
         } else {
-            (String::new(), 0, false)
+            (String::new(), 0, false, true)
+        };
+
+        let avatar_file = avatars_dir.join(format!("{id}.jpg"));
+        let avatar_path = if avatar_file.exists() {
+            Some(avatar_file)
+        } else {
+            if avatar_jobs.len() < 35 && kind != ChatKind::SavedMessages {
+                avatar_jobs.push((id, peer.clone()));
+            }
+            None
         };
 
         list.push(DialogItem {
             id,
             avatar_initials: DialogItem::initials_from_title(&title),
+            avatar_path,
             title,
             username: peer.username().map(ToString::to_string),
             phone,
@@ -708,7 +1024,7 @@ async fn load_dialogs_into(
             last_message_sender: None,
             last_message_time: ts,
             last_message_outgoing: outgoing,
-            last_message_read: true,
+            last_message_read: read,
             pinned_message_preview: None,
             custom_folders: vec![],
         });
@@ -716,6 +1032,25 @@ async fn load_dialogs_into(
 
     info!("Loaded {} live Telegram dialogs", list.len());
     let _ = evt_tx.send(TelegramEvent::DialogsLoaded(list));
+
+    // Download profile avatars in a lightweight sequential background task
+    if !avatar_jobs.is_empty() {
+        let client = conn.client.clone();
+        let tx = evt_tx.clone();
+        tokio::spawn(async move {
+            for (chat_id, peer) in avatar_jobs {
+                if let Ok(Some(photo)) = peer.photo(false).await {
+                    let dest = avatars_dir.join(format!("{chat_id}.jpg"));
+                    if client.download_media(&photo, &dest).await.is_ok() {
+                        let _ = tx.send(TelegramEvent::AvatarDownloaded {
+                            chat_id,
+                            path: dest,
+                        });
+                    }
+                }
+            }
+        });
+    }
 }
 
 fn spawn_update_listener(
@@ -723,6 +1058,7 @@ fn spawn_update_listener(
     updates_rx: mpsc::Receiver<grammers_session::updates::UpdatesLike>,
     evt_tx: mpsc::UnboundedSender<TelegramEvent>,
 ) -> JoinHandle<()> {
+    let media_cache_dir = tg_storage::LocalStore::default_data_dir().join("media_cache");
     tokio::spawn(async move {
         let cfg = UpdatesConfiguration {
             catch_up: true,
@@ -734,15 +1070,19 @@ fn spawn_update_listener(
                     match update {
                         Update::NewMessage(m) => {
                             let chat_id = m.peer_id().bare_id().unwrap_or(0);
-                            let _ = evt_tx.send(TelegramEvent::MessageIncoming(
-                                convert_message(chat_id, &m),
-                            ));
+                            let _ = evt_tx.send(TelegramEvent::MessageIncoming(convert_message(
+                                chat_id,
+                                &m,
+                                &media_cache_dir,
+                            )));
                         }
                         Update::MessageEdited(m) => {
                             let chat_id = m.peer_id().bare_id().unwrap_or(0);
-                            let _ = evt_tx.send(TelegramEvent::MessageEdited(
-                                convert_message(chat_id, &m),
-                            ));
+                            let _ = evt_tx.send(TelegramEvent::MessageEdited(convert_message(
+                                chat_id,
+                                &m,
+                                &media_cache_dir,
+                            )));
                         }
                         Update::MessageDeleted(del) => {
                             let _ = evt_tx.send(TelegramEvent::MessageDeleted {
@@ -750,6 +1090,34 @@ fn spawn_update_listener(
                                 message_ids: del.messages().to_vec(),
                             });
                         }
+                        Update::Raw(raw) => match raw.raw {
+                            tl::enums::Update::UserStatus(u) => {
+                                let (online, status_text) = format_user_status(&u.status);
+                                let _ = evt_tx.send(TelegramEvent::UserStatusChanged {
+                                    user_id: u.user_id,
+                                    online,
+                                    status_text,
+                                });
+                            }
+                            tl::enums::Update::UserTyping(u) => {
+                                let _ = evt_tx.send(TelegramEvent::ChatTyping {
+                                    chat_id: u.user_id,
+                                    status: "typing...".into(),
+                                });
+                            }
+                            tl::enums::Update::ReadHistoryOutbox(r) => {
+                                let cid = match r.peer {
+                                    tl::enums::Peer::User(u) => u.user_id,
+                                    tl::enums::Peer::Chat(c) => c.chat_id,
+                                    tl::enums::Peer::Channel(c) => c.channel_id,
+                                };
+                                let _ = evt_tx.send(TelegramEvent::MessagesReadOutbox {
+                                    chat_id: cid,
+                                    max_id: r.max_id,
+                                });
+                            }
+                            _ => {}
+                        },
                         _ => {}
                     }
                 }
@@ -761,7 +1129,11 @@ fn spawn_update_listener(
     })
 }
 
-fn convert_message(chat_id: i64, m: &grammers_client::message::Message) -> ChatMessage {
+fn convert_message(
+    chat_id: i64,
+    m: &grammers_client::message::Message,
+    media_cache_dir: &std::path::Path,
+) -> ChatMessage {
     let sender_id = m.sender_id().and_then(|p| p.bare_id()).unwrap_or(0);
     let sender_name = m
         .sender()
@@ -769,32 +1141,138 @@ fn convert_message(chat_id: i64, m: &grammers_client::message::Message) -> ChatM
         .unwrap_or("User")
         .to_string();
 
+    let msg_id = m.id();
     let media = m.media().and_then(|med| match med {
-        Media::Photo(_) => Some(MediaAttachment::Photo {
-            caption_hint: "Photo".into(),
-            width: 800,
-            height: 600,
-            local_path: None,
-        }),
-        Media::Document(doc) => Some(MediaAttachment::Document {
-            file_name: doc
-                .name()
-                .filter(|n| !n.is_empty())
-                .unwrap_or("document")
-                .to_string(),
-            size_label: format_bytes(doc.size().unwrap_or(0) as u64),
-            mime: doc.mime_type().unwrap_or("application/octet-stream").into(),
-            local_path: None,
-        }),
+        Media::Photo(_) => {
+            let cached = media_cache_dir
+                .join("photos")
+                .join(format!("{chat_id}_{msg_id}.jpg"));
+            Some(MediaAttachment::Photo {
+                caption_hint: "Photo".into(),
+                width: 800,
+                height: 600,
+                local_path: if cached.exists() { Some(cached) } else { None },
+            })
+        }
+        Media::Document(doc) => {
+            // Detect voice notes via raw DocumentAttributeAudio
+            if let tl::enums::Message::Message(raw_m) = &m.raw {
+                if let Some(tl::enums::MessageMedia::Document(md)) = &raw_m.media {
+                    if let Some(tl::enums::Document::Document(d)) = &md.document {
+                        for attr in &d.attributes {
+                            if let tl::enums::DocumentAttribute::Audio(audio) = attr {
+                                if audio.voice {
+                                    let wf: Vec<u8> = audio
+                                        .waveform
+                                        .as_deref()
+                                        .map(|w| w.iter().take(24).map(|b| (*b % 20) + 4).collect())
+                                        .unwrap_or_else(|| vec![6, 12, 18, 14, 9, 17, 21, 13, 8, 15, 11, 7]);
+                                    return Some(MediaAttachment::VoiceNote {
+                                        duration_secs: audio.duration.max(1) as u32,
+                                        waveform: wf,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Some(MediaAttachment::Document {
+                file_name: doc
+                    .name()
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or("document")
+                    .to_string(),
+                size_label: format_bytes(doc.size().unwrap_or(0) as u64),
+                mime: doc.mime_type().unwrap_or("application/octet-stream").into(),
+                local_path: None,
+            })
+        }
         Media::Sticker(st) => Some(MediaAttachment::Sticker {
             emoji: st.emoji().to_string(),
             pack_name: "Sticker".into(),
         }),
+        Media::Poll(poll) => {
+            let p = &poll.raw;
+            let tl::enums::TextWithEntities::Entities(q) = &p.question;
+            let poll_results = if let tl::enums::Message::Message(raw_m) = &m.raw {
+                if let Some(tl::enums::MessageMedia::Poll(mp)) = &raw_m.media {
+                    let tl::enums::PollResults::Results(res) = &mp.results;
+                    Some(res)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let total_voters = poll_results
+                .and_then(|r| r.total_voters)
+                .unwrap_or(0)
+                .max(0) as u32;
+            let options = p
+                .answers
+                .iter()
+                .filter_map(|a| {
+                    let tl::enums::PollAnswer::Answer(ans) = a else {
+                        return None;
+                    };
+                    let tl::enums::TextWithEntities::Entities(at) = &ans.text;
+                    let (votes, chosen) = poll_results
+                        .and_then(|res| res.results.as_deref())
+                        .and_then(|list| {
+                            list.iter().find_map(|v| {
+                                let tl::enums::PollAnswerVoters::Voters(vr) = v;
+                                if vr.option == ans.option {
+                                    Some((vr.voters.unwrap_or(0).max(0) as u32, vr.chosen))
+                                } else {
+                                    None
+                                }
+                            })
+                        })
+                        .unwrap_or((0, false));
+                    Some(PollOption {
+                        text: at.text.clone(),
+                        votes,
+                        chosen,
+                    })
+                })
+                .collect();
+            Some(MediaAttachment::Poll {
+                question: q.text.clone(),
+                options,
+                total_voters,
+            })
+        }
         _ => None,
     });
 
+    // Extract real reactions & forward header from raw TL Message
+    let mut reactions = Vec::new();
+    let mut forwarded_from = None;
+    if let tl::enums::Message::Message(raw_m) = &m.raw {
+        if let Some(tl::enums::MessageReactions::Reactions(rx)) = &raw_m.reactions {
+            for r in &rx.results {
+                let tl::enums::ReactionCount::Count(rc) = r;
+                if let tl::enums::Reaction::Emoji(em) = &rc.reaction {
+                    reactions.push(ReactionCount {
+                        emoji: em.emoticon.clone(),
+                        count: rc.count.max(0) as u32,
+                        chosen: rc.chosen_order.is_some(),
+                    });
+                }
+            }
+        }
+        if let Some(tl::enums::MessageFwdHeader::Header(fwd)) = &raw_m.fwd_from {
+            forwarded_from = fwd
+                .from_name
+                .clone()
+                .or_else(|| fwd.post_author.clone())
+                .or_else(|| Some("Forwarded".into()));
+        }
+    }
+
     ChatMessage {
-        id: m.id(),
+        id: msg_id,
         chat_id,
         sender_id,
         sender_name,
@@ -808,9 +1286,9 @@ fn convert_message(chat_id: i64, m: &grammers_client::message::Message) -> ChatM
         views: m.view_count().map(|v| v.max(0) as u32),
         reply_to_id: m.reply_to_message_id(),
         reply_preview: None,
-        forwarded_from: m.forward_header().map(|_| "Forwarded".into()),
+        forwarded_from,
         media,
-        reactions: vec![],
+        reactions,
         deleted_in_vault: false,
     }
 }

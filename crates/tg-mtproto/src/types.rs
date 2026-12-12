@@ -89,6 +89,7 @@ pub struct DialogItem {
     pub last_message_read: bool,
     pub pinned_message_preview: Option<String>,
     pub avatar_initials: String,
+    pub avatar_path: Option<PathBuf>,
     pub custom_folders: Vec<String>,
 }
 
@@ -185,13 +186,21 @@ pub struct AccountProfile {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthStage {
+    /// Not signed in yet — displays the full-screen Telegram Sign-In screen (QR / Phone).
+    SignIn,
+    /// Optional offline UI preview sandbox.
     Demo,
-    Disconnected,
+    /// Establishing MTProto 2.0 encrypted transport to Telegram DC.
     Connecting,
+    /// Connected to DC, waiting for user to enter phone or scan QR code.
     AwaitingPhone,
+    /// Verification code sent via Telegram app / SMS.
     AwaitingCode { phone: String },
+    /// Two-Step Verification (2FA SRP) cloud password required.
     Awaiting2FA { hint: String },
+    /// Live scannable QR code login token active.
     AwaitingQr { login_url: String, expires_unix: i64 },
+    /// Fully signed in via live Telegram MTProto 2.0!
     Authorized(AccountProfile),
 }
 
@@ -202,8 +211,10 @@ pub enum TelegramCommand {
         api_id: i32,
         api_hash: String,
         session_path: PathBuf,
+        media_cache_dir: PathBuf,
         proxy: ProxySettings,
         lang_code: String,
+        start_qr: bool,
     },
     RequestLoginCode {
         phone: String,
@@ -215,10 +226,15 @@ pub enum TelegramCommand {
         password: String,
     },
     StartQrLogin,
+    PollQrLogin,
     RefreshDialogs,
     LoadHistory {
         chat_id: i64,
+        offset_id: Option<i32>,
         limit: usize,
+    },
+    SearchGlobal {
+        query: String,
     },
     SendMessage {
         chat_id: i64,
@@ -231,6 +247,11 @@ pub enum TelegramCommand {
         path: PathBuf,
         caption: String,
         silent: bool,
+    },
+    DownloadDocument {
+        chat_id: i64,
+        message_id: i32,
+        file_name: String,
     },
     EditMessage {
         chat_id: i64,
@@ -268,16 +289,45 @@ pub enum TelegramCommand {
 #[derive(Debug, Clone)]
 pub enum TelegramEvent {
     AuthStageChanged(AuthStage),
+    DialogsLoading,
     DialogsLoaded(Vec<DialogItem>),
+    GlobalSearchResults(Vec<DialogItem>),
+    HistoryLoading {
+        chat_id: i64,
+    },
     HistoryLoaded {
         chat_id: i64,
         messages: Vec<ChatMessage>,
+        append_older: bool,
+        has_more: bool,
+    },
+    AvatarDownloaded {
+        chat_id: i64,
+        path: PathBuf,
+    },
+    MediaDownloaded {
+        chat_id: i64,
+        message_id: i32,
+        path: PathBuf,
     },
     MessageIncoming(ChatMessage),
     MessageEdited(ChatMessage),
     MessageDeleted {
         chat_id: Option<i64>,
         message_ids: Vec<i32>,
+    },
+    UserStatusChanged {
+        user_id: i64,
+        online: bool,
+        status_text: String,
+    },
+    ChatTyping {
+        chat_id: i64,
+        status: String,
+    },
+    MessagesReadOutbox {
+        chat_id: i64,
+        max_id: i32,
     },
     RawApiResponse {
         method: String,

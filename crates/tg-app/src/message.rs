@@ -5,6 +5,8 @@ use tg_mtproto::ChatFolder;
 use tg_storage::ProxyKind;
 use tg_theme::{FolderLayout, MessageDensity, Rgba, ThemePreset, WallpaperStyle};
 
+use crate::views::auth::SignInMethod;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
     Account,
@@ -27,10 +29,15 @@ pub enum InfoMediaTab {
 pub enum Message {
     // Tick / MTProto event polling
     PollEvents,
+    QrPollTick,
 
     // Navigation & Selection
     SelectFolder(ChatFolder),
     SelectChat(i64),
+    SelectGlobalPeer(i64),
+    RefreshDialogs,
+    LoadOlderMessages,
+    DownloadDocument(i32, String),
     SearchChanged(String),
     ToggleChatSearch,
     ChatSearchChanged(String),
@@ -92,12 +99,16 @@ pub enum Message {
     ToggleTypingStatus(bool),
 
     // Live MTProto Auth & Connection
+    SelectSignInMethod(SignInMethod),
+    ToggleSignInApiFields,
+    OpenSignInScreen,
     ApiIdChanged(String),
     ApiHashChanged(String),
     PhoneChanged(String),
     LoginCodeChanged(String),
     Password2FAChanged(String),
     ConnectLiveMtProto,
+    ConnectWithQr,
     RequestLoginCode,
     SubmitLoginCode,
     Submit2FAPassword,

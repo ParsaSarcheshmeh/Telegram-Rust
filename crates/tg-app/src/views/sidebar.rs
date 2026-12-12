@@ -21,8 +21,10 @@ use crate::widgets::{avatar::avatar_widget, icons};
 #[allow(clippy::too_many_arguments)]
 pub fn sidebar_view<'a>(
     palette: &TelegramPalette,
-    i18n: &I18n,
+    i18n: &'a I18n,
     dialogs: &[DialogItem],
+    global_results: &[DialogItem],
+    dialogs_loading: bool,
     drafts: &HashMap<i64, String>,
     active_folder: &ChatFolder,
     folder_layout: FolderLayout,
@@ -58,11 +60,27 @@ pub fn sidebar_view<'a>(
     };
 
     // Subtle live MTProto / Demo connection strip (fully localized!)
-    let (conn_label, conn_dot) = match auth_stage {
-        AuthStage::Demo => (i18n.t("auth.mode_demo"), palette.warning),
-        AuthStage::Authorized(_) => (i18n.t("auth.connected"), palette.success),
-        AuthStage::Connecting => ("Connecting to Telegram DC...", palette.accent),
-        _ => (i18n.t("auth.disconnected"), palette.text_muted),
+    let (conn_label, conn_dot, conn_msg) = match auth_stage {
+        AuthStage::Demo => (
+            i18n.t("auth.mode_demo"),
+            palette.warning,
+            Message::OpenSignInScreen,
+        ),
+        AuthStage::Authorized(_) => (
+            i18n.t("auth.connected"),
+            palette.success,
+            Message::RefreshDialogs,
+        ),
+        AuthStage::Connecting => (
+            i18n.t("signin.connecting"),
+            palette.accent,
+            Message::OpenSettings(SettingsTab::Account),
+        ),
+        _ => (
+            i18n.t("signin.welcome"),
+            palette.accent,
+            Message::OpenSignInScreen,
+        ),
     };
 
     let status_pill = button(
@@ -84,7 +102,7 @@ pub fn sidebar_view<'a>(
     .width(Length::Fill)
     .padding([5, 10])
     .style(icon_button_style(palette, false))
-    .on_press(Message::OpenSettings(SettingsTab::Account));
+    .on_press(conn_msg);
 
     // Filter + sort dialogs (pinned first, then newest timestamp)
     let q = search_query.trim().to_lowercase();
@@ -113,6 +131,19 @@ pub fn sidebar_view<'a>(
     });
 
     let mut list_col = Column::new().spacing(2).padding([4, 8]);
+
+    if dialogs_loading {
+        list_col = list_col.push(
+            container(
+                text(i18n.t("chat.loading_dialogs"))
+                    .size(12.5)
+                    .color(to_color(palette.accent)),
+            )
+            .width(Length::Fill)
+            .padding([12, 10])
+            .center_x(Length::Fill),
+        );
+    }
 
     for dialog in visible {
         let selected = selected_chat_id == Some(dialog.id);
@@ -317,6 +348,7 @@ pub fn sidebar_view<'a>(
             let av = avatar_widget(
                 dialog.id,
                 dialog.avatar_initials.clone(),
+                dialog.avatar_path.as_deref(),
                 dialog.kind,
                 dialog.online,
                 palette.online_dot,
@@ -347,6 +379,62 @@ pub fn sidebar_view<'a>(
             .on_press(Message::SelectChat(dialog.id));
 
         list_col = list_col.push(chat_btn);
+    }
+
+    // Global Telegram Search Results (live MTProto `contacts.search`)
+    if !q.is_empty() && !global_results.is_empty() {
+        list_col = list_col.push(
+            container(
+                text(i18n.t("chat.global_results"))
+                    .size(11.5)
+                    .font(Font {
+                        weight: iced::font::Weight::Bold,
+                        ..Font::with_name("Vazirmatn")
+                    })
+                    .color(to_color(palette.accent)),
+            )
+            .padding([10, 10]),
+        );
+        for peer in global_results {
+            if dialogs.iter().any(|d| d.id == peer.id) {
+                continue;
+            }
+            let av = avatar_widget(
+                peer.id,
+                peer.avatar_initials.clone(),
+                peer.avatar_path.as_deref(),
+                peer.kind,
+                peer.online,
+                palette.online_dot,
+                palette.sidebar_bg,
+                palette.accent,
+                40.0,
+            );
+            let meta = column![
+                text(peer.title.clone())
+                    .size(13)
+                    .wrapping(text::Wrapping::None)
+                    .font(Font {
+                        weight: iced::font::Weight::Bold,
+                        ..Font::with_name("Vazirmatn")
+                    })
+                    .color(to_color(palette.text_primary)),
+                text(peer.last_message_preview.clone())
+                    .size(11.5)
+                    .wrapping(text::Wrapping::None)
+                    .color(to_color(palette.text_secondary)),
+            ]
+            .spacing(2)
+            .width(Length::Fill);
+
+            list_col = list_col.push(
+                button(row![av, meta].spacing(10).align_y(Alignment::Center))
+                    .width(Length::Fill)
+                    .padding([7, 10])
+                    .style(chat_row_button_style(palette, false))
+                    .on_press(Message::SelectGlobalPeer(peer.id)),
+            );
+        }
     }
 
     let mut sidebar_col = Column::new()

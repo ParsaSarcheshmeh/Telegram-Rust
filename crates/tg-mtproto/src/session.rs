@@ -103,6 +103,14 @@ impl FileSession {
         })
     }
 
+    /// Returns true if any datacenter has a persisted MTProto authorization key.
+    pub fn has_auth_key(&self) -> bool {
+        self.data
+            .lock()
+            .map(|d| d.dc_options.values().any(|dc| dc.auth_key.is_some()))
+            .unwrap_or(false)
+    }
+
     fn lock(&self) -> Result<MutexGuard<'_, SessionData>, FileSessionError> {
         self.data.lock().map_err(|_| FileSessionError::Poisoned)
     }

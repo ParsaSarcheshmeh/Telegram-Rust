@@ -50,6 +50,7 @@ pub fn build_demo_dataset() -> DemoDataset {
             last_message_read: true,
             pinned_message_preview: Some("MTProto 2.0 + Pure Rust GPU UI (iced 0.14)".into()),
             avatar_initials: "SM".into(),
+            avatar_path: None,
             custom_folders: vec!["Work".into()],
         },
         DialogItem {
@@ -74,6 +75,7 @@ pub fn build_demo_dataset() -> DemoDataset {
             last_message_read: false,
             pinned_message_preview: Some("قوانین گروه و لینک مخزن Telegram-Rust روی گیت‌هاب".into()),
             avatar_initials: "ار".into(),
+            avatar_path: None,
             custom_folders: vec!["Dev".into()],
         },
         DialogItem {
@@ -98,6 +100,7 @@ pub fn build_demo_dataset() -> DemoDataset {
             last_message_read: true,
             pinned_message_preview: Some("Welcome to Telegram!".into()),
             avatar_initials: "TN".into(),
+            avatar_path: None,
             custom_folders: vec![],
         },
         DialogItem {
@@ -122,6 +125,7 @@ pub fn build_demo_dataset() -> DemoDataset {
             last_message_read: false,
             pinned_message_preview: None,
             avatar_initials: "سم".into(),
+            avatar_path: None,
             custom_folders: vec!["Friends".into()],
         },
         DialogItem {
@@ -146,6 +150,7 @@ pub fn build_demo_dataset() -> DemoDataset {
             last_message_read: true,
             pinned_message_preview: None,
             avatar_initials: "AM".into(),
+            avatar_path: None,
             custom_folders: vec!["Work".into()],
         },
         DialogItem {
@@ -170,6 +175,7 @@ pub fn build_demo_dataset() -> DemoDataset {
             last_message_read: true,
             pinned_message_preview: None,
             avatar_initials: "BF".into(),
+            avatar_path: None,
             custom_folders: vec![],
         },
         DialogItem {
@@ -194,6 +200,7 @@ pub fn build_demo_dataset() -> DemoDataset {
             last_message_read: true,
             pinned_message_preview: None,
             avatar_initials: "RG".into(),
+            avatar_path: None,
             custom_folders: vec!["Dev".into()],
         },
         DialogItem {
@@ -218,6 +225,7 @@ pub fn build_demo_dataset() -> DemoDataset {
             last_message_read: true,
             pinned_message_preview: None,
             avatar_initials: "AR".into(),
+            avatar_path: None,
             custom_folders: vec![],
         },
     ];

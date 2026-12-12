@@ -3,24 +3,28 @@
 //! Architecture:
 //! - Pure-Rust MTProto 2.0 + Full TL Schema via `tg-mtproto` (`grammers-client 0.12`)
 //! - GPU-accelerated zero-WebView Desktop UI via `iced 0.14` (wgpu + tiny-skia + cosmic-text)
-//! - Embedded Vazirmatn Regular & Bold fonts for razor-sharp Persian/Arabic RTL + English rendering
-//! - Accurate Jalali/Shamsi calendar & Persian digits (`tg-i18n`)
-//! - Exact Telegram Desktop themes + deep customization + `.tdesktop-theme` import (`tg-theme`)
-//! - Ultra-low-memory SQLite settings, drafts & Anti-Delete Vault (`tg-storage`)
+//! - Embedded Telegram-Rust app icon + Wayland `application_id` + XDG desktop integration
+//! - Real full-screen Telegram Sign-In flow (QR Code + Phone/Code/2FA + Proxy) & auto-reconnect
+//! - Real dialogs, message pagination, inline photo/avatar downloads, document downloads & global search
+//! - Embedded Vazirmatn Regular & Bold fonts + Jalali calendar + Persian/English/Global i18n
+//! - Exact Telegram Desktop themes + deep customization + `.tdesktop-theme` import
+//! - Low-memory SQLite settings, drafts & Anti-Delete Vault
 
+mod desktop;
 mod message;
 mod style;
 mod views;
 mod widgets;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::Utc;
 use iced::widget::{Row, Stack, button, container, qr_code, row, text};
-use iced::{Alignment, Element, Font, Length, Size, Subscription, Task, Theme};
+use iced::{Alignment, Element, Font, Length, Subscription, Task, Theme};
 use tg_i18n::I18n;
+use tg_mtproto::session::FileSession;
 use tg_mtproto::{
     AccountProfile, AuthStage, ChatFolder, ChatKind, ChatMessage, DialogItem, MediaAttachment,
     ReactionCount, TelegramCommand, TelegramEvent, build_demo_dataset, spawn_mtproto_actor,
@@ -31,7 +35,8 @@ use tokio::sync::mpsc;
 
 use crate::message::{InfoMediaTab, Message, SettingsTab};
 use crate::style::{iced_theme_from_palette, pill_badge_style, to_color};
-use crate::views::{chat, info_panel, modals, rail, sidebar};
+use crate::views::auth::SignInMethod;
+use crate::views::{auth, chat, info_panel, modals, rail, sidebar};
 
 const VAZIRMATN_REGULAR: &[u8] = include_bytes!("../../../assets/fonts/Vazirmatn-Regular.ttf");
 const VAZIRMATN_BOLD: &[u8] = include_bytes!("../../../assets/fonts/Vazirmatn-Bold.ttf");
@@ -44,6 +49,9 @@ fn main() -> iced::Result {
         )
         .try_init();
 
+    // Ensure Wayland/XDG icon and .desktop integration exist so the dock shows our Telegram icon
+    desktop::ensure_linux_desktop_integration();
+
     iced::application(TelegramApp::boot, TelegramApp::update, TelegramApp::view)
         .title(TelegramApp::title)
         .theme(TelegramApp::theme)
@@ -51,8 +59,7 @@ fn main() -> iced::Result {
         .font(VAZIRMATN_REGULAR)
         .font(VAZIRMATN_BOLD)
         .default_font(Font::with_name("Vazirmatn"))
-        .window_size(Size::new(1280.0, 820.0))
-        .centered()
+        .window(desktop::window_settings())
         .antialiasing(true)
         .run()
 }
@@ -62,6 +69,8 @@ struct TelegramApp {
     settings: AppSettings,
     i18n: I18n,
     auth_stage: AuthStage,
+    sign_in_method: SignInMethod,
+    show_sign_in_api_fields: bool,
     me: AccountProfile,
 
     // Live MTProto async actor channels
@@ -70,7 +79,11 @@ struct TelegramApp {
 
     // Telegram data state
     dialogs: Vec<DialogItem>,
+    global_results: Vec<DialogItem>,
+    dialogs_loading: bool,
     histories: HashMap<i64, Vec<ChatMessage>>,
+    history_loading_chat: Option<i64>,
+    chats_with_more: HashSet<i64>,
     drafts: HashMap<i64, String>,
     vault_entries: Vec<VaultEntry>,
 
@@ -147,9 +160,7 @@ impl TelegramApp {
         i18n.use_persian_digits = settings.use_persian_digits;
         i18n.auto_rtl = settings.auto_rtl;
 
-        let demo = build_demo_dataset();
         let (cmd_tx, evt_rx) = spawn_mtproto_actor();
-        let selected_chat_id = demo.dialogs.get(1).map(|d| d.id).or(Some(1));
         let custom_accent_hex = settings
             .customization
             .custom_accent
@@ -157,20 +168,62 @@ impl TelegramApp {
             .unwrap_or_else(|| "#2aabee".into());
         let proxy_port_str = settings.proxy.port.to_string();
 
+        // Auto-reconnect if the user already has a saved authorized Telegram session!
+        let mut initial_stage = AuthStage::SignIn;
+        if e2e_capture_dir.is_none() {
+            if let Some(st) = store.as_ref() {
+                if st.has_saved_session(&settings.active_account) {
+                    let sess_path = st.session_path(&settings.active_account);
+                    if FileSession::open(&sess_path)
+                        .map(|s| s.has_auth_key())
+                        .unwrap_or(false)
+                    {
+                        if let Ok(api_id) = settings.api_id.trim().parse::<i32>() {
+                            initial_stage = AuthStage::Connecting;
+                            let _ = cmd_tx.send(TelegramCommand::Connect {
+                                api_id,
+                                api_hash: settings.api_hash.trim().to_string(),
+                                session_path: sess_path,
+                                media_cache_dir: st.media_cache_dir(),
+                                proxy: settings.proxy.clone(),
+                                lang_code: settings.language.code().to_string(),
+                                start_qr: false,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        let me = AccountProfile {
+            id: 0,
+            display_name: "Telegram User".into(),
+            username: None,
+            phone: settings.last_phone.clone(),
+            dc_id: 2,
+            tl_layer: tg_mtproto::TL_LAYER,
+        };
+
         let app = Self {
             store,
             settings,
             i18n,
-            auth_stage: AuthStage::Demo,
-            me: demo.me,
+            auth_stage: initial_stage,
+            sign_in_method: SignInMethod::Phone,
+            show_sign_in_api_fields: false,
+            me,
             cmd_tx,
             evt_rx: Arc::new(Mutex::new(evt_rx)),
-            dialogs: demo.dialogs,
-            histories: demo.histories,
+            dialogs: Vec::new(),
+            global_results: Vec::new(),
+            dialogs_loading: false,
+            histories: HashMap::new(),
+            history_loading_chat: None,
+            chats_with_more: HashSet::new(),
             drafts,
             vault_entries,
             active_folder: ChatFolder::All,
-            selected_chat_id,
+            selected_chat_id: None,
             search_query: String::new(),
             chat_search_open: false,
             chat_search_query: String::new(),
@@ -209,7 +262,11 @@ impl TelegramApp {
             .map(|d| d.unread_count)
             .sum();
         if unread > 0 {
-            format!("{} ({})", self.i18n.t("app.name"), self.i18n.fmt_number(unread))
+            format!(
+                "{} ({})",
+                self.i18n.t("app.name"),
+                self.i18n.fmt_number(unread)
+            )
         } else {
             self.i18n.t("app.name").to_string()
         }
@@ -220,13 +277,16 @@ impl TelegramApp {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        let poll = iced::time::every(Duration::from_millis(90)).map(|_| Message::PollEvents);
-        if self.e2e_capture_dir.is_some() {
-            let e2e = iced::time::every(Duration::from_millis(450)).map(|_| Message::E2eTick);
-            Subscription::batch([poll, e2e])
-        } else {
-            poll
+        let mut subs = vec![
+            iced::time::every(Duration::from_millis(90)).map(|_| Message::PollEvents),
+        ];
+        if matches!(self.auth_stage, AuthStage::AwaitingQr { .. }) {
+            subs.push(iced::time::every(Duration::from_millis(2500)).map(|_| Message::QrPollTick));
         }
+        if self.e2e_capture_dir.is_some() {
+            subs.push(iced::time::every(Duration::from_millis(450)).map(|_| Message::E2eTick));
+        }
+        Subscription::batch(subs)
     }
 
     fn persist_settings(&self) {
@@ -239,8 +299,45 @@ impl TelegramApp {
         matches!(self.auth_stage, AuthStage::Authorized(_))
     }
 
+    fn is_in_main_shell(&self) -> bool {
+        matches!(self.auth_stage, AuthStage::Authorized(_) | AuthStage::Demo)
+    }
+
     fn show_toast(&mut self, msg: impl Into<String>, is_error: bool) {
         self.toast = Some((msg.into(), is_error));
+    }
+
+    fn start_mtproto_connect(&mut self, start_qr: bool) {
+        let Ok(api_id) = self.settings.api_id.trim().parse::<i32>() else {
+            self.show_toast("Enter a valid numeric Telegram API ID", true);
+            return;
+        };
+        if self.settings.api_hash.trim().is_empty() {
+            self.show_toast("Enter a valid Telegram API Hash", true);
+            return;
+        }
+        let session_path = self
+            .store
+            .as_ref()
+            .map(|s| s.session_path(&self.settings.active_account))
+            .unwrap_or_else(|| {
+                LocalStore::default_data_dir().join("session_default.session.json")
+            });
+        let media_cache_dir = self
+            .store
+            .as_ref()
+            .map(LocalStore::media_cache_dir)
+            .unwrap_or_else(|| LocalStore::default_data_dir().join("media_cache"));
+
+        let _ = self.cmd_tx.send(TelegramCommand::Connect {
+            api_id,
+            api_hash: self.settings.api_hash.trim().to_string(),
+            session_path,
+            media_cache_dir,
+            proxy: self.settings.proxy.clone(),
+            lang_code: self.settings.language.code().to_string(),
+            start_qr,
+        });
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
@@ -256,12 +353,16 @@ impl TelegramApp {
                     self.handle_mtproto_event(evt);
                 }
             }
+            Message::QrPollTick => {
+                if matches!(self.auth_stage, AuthStage::AwaitingQr { .. }) {
+                    let _ = self.cmd_tx.send(TelegramCommand::PollQrLogin);
+                }
+            }
 
             Message::SelectFolder(folder) => {
                 self.active_folder = folder;
             }
             Message::SelectChat(chat_id) => {
-                // Save current draft before switching
                 if let Some(prev_id) = self.selected_chat_id {
                     self.save_chat_draft(prev_id, &self.composer_text.clone());
                 }
@@ -271,7 +372,6 @@ impl TelegramApp {
                 self.editing_msg_id = None;
                 self.composer_text = self.drafts.get(&chat_id).cloned().unwrap_or_default();
 
-                // Mark read (respecting Ghost Mode!)
                 if !self.settings.privacy.ghost_mode {
                     if let Some(d) = self.dialogs.iter_mut().find(|d| d.id == chat_id) {
                         d.unread_count = 0;
@@ -285,13 +385,89 @@ impl TelegramApp {
                 }
 
                 if self.is_live() && !self.histories.contains_key(&chat_id) {
+                    self.history_loading_chat = Some(chat_id);
                     let _ = self.cmd_tx.send(TelegramCommand::LoadHistory {
                         chat_id,
-                        limit: 60,
+                        offset_id: None,
+                        limit: 50,
                     });
                 }
             }
-            Message::SearchChanged(q) => self.search_query = q,
+            Message::SelectGlobalPeer(peer_id) => {
+                if let Some(peer) = self.global_results.iter().find(|p| p.id == peer_id).cloned() {
+                    if !self.dialogs.iter().any(|d| d.id == peer.id) {
+                        self.dialogs.insert(0, peer);
+                    }
+                    self.search_query.clear();
+                    self.global_results.clear();
+                    return self.update(Message::SelectChat(peer_id));
+                }
+            }
+            Message::RefreshDialogs => {
+                if self.is_live() {
+                    self.dialogs_loading = true;
+                    let _ = self.cmd_tx.send(TelegramCommand::RefreshDialogs);
+                }
+            }
+            Message::LoadOlderMessages => {
+                if self.is_live() {
+                    if let Some(chat_id) = self.selected_chat_id {
+                        let oldest_id = self
+                            .histories
+                            .get(&chat_id)
+                            .and_then(|list| list.first())
+                            .map(|m| m.id);
+                        if let Some(oid) = oldest_id {
+                            self.history_loading_chat = Some(chat_id);
+                            let _ = self.cmd_tx.send(TelegramCommand::LoadHistory {
+                                chat_id,
+                                offset_id: Some(oid),
+                                limit: 50,
+                            });
+                        }
+                    }
+                }
+            }
+            Message::DownloadDocument(message_id, file_name) => {
+                if let Some(chat_id) = self.selected_chat_id {
+                    // If already cached locally, open directly
+                    if let Some(existing) = self
+                        .histories
+                        .get(&chat_id)
+                        .and_then(|list| list.iter().find(|m| m.id == message_id))
+                        .and_then(|m| match &m.media {
+                            Some(MediaAttachment::Document { local_path, .. }) => {
+                                local_path.clone()
+                            }
+                            _ => None,
+                        })
+                        .filter(|p| p.exists())
+                    {
+                        let _ = std::process::Command::new("xdg-open").arg(&existing).spawn();
+                    } else if self.is_live() {
+                        let _ = self.cmd_tx.send(TelegramCommand::DownloadDocument {
+                            chat_id,
+                            message_id,
+                            file_name,
+                        });
+                    } else {
+                        self.show_toast(
+                            "Sign in to your Telegram account to download real cloud files",
+                            false,
+                        );
+                    }
+                }
+            }
+            Message::SearchChanged(q) => {
+                self.search_query = q.clone();
+                if self.is_live() {
+                    if q.trim().len() >= 3 {
+                        let _ = self.cmd_tx.send(TelegramCommand::SearchGlobal { query: q });
+                    } else {
+                        self.global_results.clear();
+                    }
+                }
+            }
             Message::ToggleChatSearch => {
                 self.chat_search_open = !self.chat_search_open;
                 if !self.chat_search_open {
@@ -466,7 +642,7 @@ impl TelegramApp {
                             };
                             self.histories.entry(chat_id).or_default().push(msg);
                             if let Some(d) = self.dialogs.iter_mut().find(|d| d.id == chat_id) {
-                                d.last_message_preview = format!("📎 {file_name}");
+                                d.last_message_preview = file_name;
                                 d.last_message_time = now;
                             }
                             self.composer_text.clear();
@@ -646,6 +822,7 @@ impl TelegramApp {
                     last_message_read: true,
                     pinned_message_preview: None,
                     avatar_initials: "NG".into(),
+                    avatar_path: None,
                     custom_folders: vec![],
                 });
                 self.selected_chat_id = Some(id);
@@ -676,6 +853,7 @@ impl TelegramApp {
                     last_message_read: true,
                     pinned_message_preview: None,
                     avatar_initials: "NC".into(),
+                    avatar_path: None,
                     custom_folders: vec![],
                 });
                 self.selected_chat_id = Some(id);
@@ -738,7 +916,10 @@ impl TelegramApp {
             }
             Message::ImportThemeFile => {
                 if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Telegram Theme", &["json", "tdesktop-theme", "tdesktop-palette"])
+                    .add_filter(
+                        "Telegram Theme",
+                        &["json", "tdesktop-theme", "tdesktop-palette"],
+                    )
                     .pick_file()
                 {
                     let ext = path
@@ -856,7 +1037,19 @@ impl TelegramApp {
                 self.persist_settings();
             }
 
-            // Live MTProto 2.0 Auth
+            // Live MTProto 2.0 Auth & Sign-In Screen
+            Message::SelectSignInMethod(method) => {
+                self.sign_in_method = method;
+            }
+            Message::ToggleSignInApiFields => {
+                self.show_sign_in_api_fields = !self.show_sign_in_api_fields;
+            }
+            Message::OpenSignInScreen => {
+                self.drawer_open = false;
+                self.settings_open = None;
+                self.auth_stage = AuthStage::SignIn;
+                self.qr_data = None;
+            }
             Message::ApiIdChanged(v) => {
                 self.settings.api_id = v;
                 self.persist_settings();
@@ -872,31 +1065,23 @@ impl TelegramApp {
             Message::LoginCodeChanged(v) => self.login_code = v,
             Message::Password2FAChanged(v) => self.password_2fa = v,
             Message::ConnectLiveMtProto => {
-                let Ok(api_id) = self.settings.api_id.trim().parse::<i32>() else {
-                    self.show_toast("Enter a valid numeric Telegram API ID from my.telegram.org", true);
-                    return Task::none();
-                };
-                if self.settings.api_hash.trim().is_empty() {
-                    self.show_toast("Enter your Telegram API Hash from my.telegram.org", true);
+                if self.settings.last_phone.trim().is_empty() {
+                    self.show_toast(
+                        "Enter your phone number in international format (e.g. +98912...)",
+                        true,
+                    );
                     return Task::none();
                 }
-                let session_path = self
-                    .store
-                    .as_ref()
-                    .map(|s| s.session_path(&self.settings.active_account))
-                    .unwrap_or_else(|| LocalStore::default_data_dir().join("session_default.sqlite"));
-                let _ = self.cmd_tx.send(TelegramCommand::Connect {
-                    api_id,
-                    api_hash: self.settings.api_hash.trim().to_string(),
-                    session_path,
-                    proxy: self.settings.proxy.clone(),
-                    lang_code: self.settings.language.code().to_string(),
-                });
+                self.start_mtproto_connect(false);
+            }
+            Message::ConnectWithQr => {
+                self.sign_in_method = SignInMethod::QrCode;
+                self.start_mtproto_connect(true);
             }
             Message::RequestLoginCode => {
                 let phone = self.settings.last_phone.trim().to_string();
                 if phone.is_empty() {
-                    self.show_toast("Enter your phone number in international format (+98...)", true);
+                    self.show_toast("Enter your phone number (+98...)", true);
                 } else {
                     let _ = self.cmd_tx.send(TelegramCommand::RequestLoginCode { phone });
                 }
@@ -912,7 +1097,11 @@ impl TelegramApp {
                     .send(TelegramCommand::Submit2FAPassword { password: pw });
             }
             Message::StartQrLogin => {
-                let _ = self.cmd_tx.send(TelegramCommand::StartQrLogin);
+                if matches!(self.auth_stage, AuthStage::SignIn | AuthStage::Demo) {
+                    self.start_mtproto_connect(true);
+                } else {
+                    let _ = self.cmd_tx.send(TelegramCommand::StartQrLogin);
+                }
             }
             Message::SwitchToDemoMode => {
                 let _ = self.cmd_tx.send(TelegramCommand::Disconnect);
@@ -921,12 +1110,19 @@ impl TelegramApp {
                 self.me = demo.me;
                 self.dialogs = demo.dialogs;
                 self.histories = demo.histories;
-                self.selected_chat_id = self.dialogs.first().map(|d| d.id);
+                self.selected_chat_id = self.dialogs.get(1).map(|d| d.id).or(Some(1));
                 self.qr_data = None;
+                self.settings_open = None;
+                self.dialogs_loading = false;
+                self.history_loading_chat = None;
             }
             Message::SignOutLive => {
                 let _ = self.cmd_tx.send(TelegramCommand::SignOut);
                 self.qr_data = None;
+                self.dialogs.clear();
+                self.histories.clear();
+                self.selected_chat_id = None;
+                self.settings_open = None;
             }
 
             // Proxy & Advanced
@@ -969,63 +1165,61 @@ impl TelegramApp {
                 });
             }
 
+            // Built-in GPU E2E visual verification runner
             Message::E2eTick => {
                 if self.e2e_capture_dir.is_none() || self.e2e_waiting_shot {
                     return Task::none();
                 }
                 match self.e2e_stage {
                     0 => {
-                        // Allow initial GPU font atlas & Wayland surface warmup
                         self.e2e_stage = 1;
                     }
                     1 => {
-                        // Send a short test message to verify tight bubble wrapping
-                        self.composer_text = "Hi!".into();
-                        let _ = self.update(Message::SendMessage);
-                        self.e2e_stage = 2;
-                    }
-                    2 => {
-                        // Wait one frame after SendMessage layout swap before taking screenshot
-                        self.e2e_stage = 3;
-                    }
-                    3 => {
+                        // Capture the live Sign-In screen (default boot experience!)
                         self.e2e_waiting_shot = true;
-                        let name = "01_en_tinted.png".to_string();
+                        let name = "00_signin_screen.png".to_string();
                         return iced::window::oldest()
                             .and_then(iced::window::screenshot)
                             .map(move |shot| Message::E2eScreenshotSaved(name.clone(), shot));
                     }
-                    4 => {
-                        let _ = self.update(Message::SelectLanguage(tg_i18n::Language::Persian));
-                        self.e2e_stage = 5;
+                    2 => {
+                        // Switch into Demo sandbox to verify full chat layout, Persian RTL, Day Classic, and Settings
+                        let _ = self.update(Message::SwitchToDemoMode);
+                        self.composer_text = "Hi!".into();
+                        let _ = self.update(Message::SendMessage);
+                        self.e2e_stage = 3;
                     }
-                    5 => {
+                    3 => {
+                        let _ = self.update(Message::SelectLanguage(tg_i18n::Language::Persian));
+                        self.e2e_stage = 4;
+                    }
+                    4 => {
                         self.e2e_waiting_shot = true;
                         let name = "02_fa_rtl.png".to_string();
                         return iced::window::oldest()
                             .and_then(iced::window::screenshot)
                             .map(move |shot| Message::E2eScreenshotSaved(name.clone(), shot));
                     }
-                    6 => {
+                    5 => {
                         let _ = self.update(Message::SelectLanguage(tg_i18n::Language::English));
                         let _ = self.update(Message::SelectThemePreset(ThemePreset::DayClassic));
                         self.info_panel_open = true;
-                        self.e2e_stage = 7;
+                        self.e2e_stage = 6;
                     }
-                    7 => {
+                    6 => {
                         self.e2e_waiting_shot = true;
                         let name = "03_day_classic_info.png".to_string();
                         return iced::window::oldest()
                             .and_then(iced::window::screenshot)
                             .map(move |shot| Message::E2eScreenshotSaved(name.clone(), shot));
                     }
-                    8 => {
+                    7 => {
                         let _ = self.update(Message::SelectThemePreset(ThemePreset::Tinted));
                         self.info_panel_open = false;
                         self.settings_open = Some(SettingsTab::Appearance);
-                        self.e2e_stage = 9;
+                        self.e2e_stage = 8;
                     }
-                    9 => {
+                    8 => {
                         self.e2e_waiting_shot = true;
                         let name = "04_settings_appearance.png".to_string();
                         return iced::window::oldest()
@@ -1065,40 +1259,109 @@ impl TelegramApp {
                 }
                 if let AuthStage::Authorized(ref profile) = stage {
                     self.me = profile.clone();
-                    self.show_toast("Connected to live Telegram MTProto 2.0!", false);
+                    self.settings_open = None;
+                    self.dialogs_loading = true;
+                    self.show_toast("Signed in via live Telegram MTProto 2.0!", false);
                 }
-                if matches!(stage, AuthStage::AwaitingPhone) && !self.settings.last_phone.trim().is_empty() {
+                if matches!(stage, AuthStage::AwaitingPhone)
+                    && !self.settings.last_phone.trim().is_empty()
+                {
                     let _ = self.cmd_tx.send(TelegramCommand::RequestLoginCode {
                         phone: self.settings.last_phone.trim().to_string(),
                     });
                 }
                 self.auth_stage = stage;
             }
+            TelegramEvent::DialogsLoading => {
+                self.dialogs_loading = true;
+            }
             TelegramEvent::DialogsLoaded(dialogs) => {
+                self.dialogs_loading = false;
                 self.dialogs = dialogs;
-                if let Some(first) = self.dialogs.first() {
-                    let id = first.id;
-                    self.selected_chat_id = Some(id);
-                    let _ = self.cmd_tx.send(TelegramCommand::LoadHistory {
-                        chat_id: id,
-                        limit: 60,
-                    });
+                if self.selected_chat_id.is_none() {
+                    if let Some(first) = self.dialogs.first() {
+                        let id = first.id;
+                        self.selected_chat_id = Some(id);
+                        self.history_loading_chat = Some(id);
+                        let _ = self.cmd_tx.send(TelegramCommand::LoadHistory {
+                            chat_id: id,
+                            offset_id: None,
+                            limit: 50,
+                        });
+                    }
                 }
             }
-            TelegramEvent::HistoryLoaded { chat_id, messages } => {
-                self.histories.insert(chat_id, messages);
+            TelegramEvent::GlobalSearchResults(results) => {
+                self.global_results = results;
+            }
+            TelegramEvent::HistoryLoading { chat_id } => {
+                self.history_loading_chat = Some(chat_id);
+            }
+            TelegramEvent::HistoryLoaded {
+                chat_id,
+                messages,
+                append_older,
+                has_more,
+            } => {
+                if self.history_loading_chat == Some(chat_id) {
+                    self.history_loading_chat = None;
+                }
+                if has_more {
+                    self.chats_with_more.insert(chat_id);
+                } else {
+                    self.chats_with_more.remove(&chat_id);
+                }
+                if append_older {
+                    let entry = self.histories.entry(chat_id).or_default();
+                    let mut combined = messages;
+                    combined.extend(entry.drain(..));
+                    *entry = combined;
+                } else {
+                    self.histories.insert(chat_id, messages);
+                }
+            }
+            TelegramEvent::AvatarDownloaded { chat_id, path } => {
+                if let Some(d) = self.dialogs.iter_mut().find(|d| d.id == chat_id) {
+                    d.avatar_path = Some(path);
+                }
+            }
+            TelegramEvent::MediaDownloaded {
+                chat_id,
+                message_id,
+                path,
+            } => {
+                if let Some(list) = self.histories.get_mut(&chat_id) {
+                    if let Some(m) = list.iter_mut().find(|m| m.id == message_id) {
+                        match m.media.as_mut() {
+                            Some(MediaAttachment::Photo { local_path, .. }) => {
+                                *local_path = Some(path);
+                            }
+                            Some(MediaAttachment::Document { local_path, .. }) => {
+                                *local_path = Some(path);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
             }
             TelegramEvent::MessageIncoming(msg) => {
                 let chat_id = msg.chat_id;
                 if let Some(d) = self.dialogs.iter_mut().find(|d| d.id == chat_id) {
-                    d.last_message_preview = msg.text.clone();
+                    d.last_message_preview = if msg.text.is_empty() {
+                        "Media".into()
+                    } else {
+                        msg.text.clone()
+                    };
                     d.last_message_time = msg.timestamp;
                     d.last_message_outgoing = msg.outgoing;
                     if self.selected_chat_id != Some(chat_id) && !msg.outgoing {
                         d.unread_count += 1;
                     }
                 }
-                self.histories.entry(chat_id).or_default().push(msg);
+                let list = self.histories.entry(chat_id).or_default();
+                if !list.iter().any(|m| m.id == msg.id) {
+                    list.push(msg);
+                }
             }
             TelegramEvent::MessageEdited(edited) => {
                 let chat_title = self.chat_title(edited.chat_id);
@@ -1107,21 +1370,13 @@ impl TelegramApp {
                 if let Some(list) = self.histories.get_mut(&edited_chat_id) {
                     if let Some(m) = list.iter_mut().find(|m| m.id == edited.id) {
                         if self.settings.privacy.anti_delete_vault {
-                            vault_capture =
-                                Some((m.id, m.sender_name.clone(), m.text.clone()));
+                            vault_capture = Some((m.id, m.sender_name.clone(), m.text.clone()));
                         }
                         *m = edited;
                     }
                 }
                 if let Some((mid, sender, orig)) = vault_capture {
-                    self.record_vault(
-                        edited_chat_id,
-                        &chat_title,
-                        mid,
-                        &sender,
-                        &orig,
-                        "edited",
-                    );
+                    self.record_vault(edited_chat_id, &chat_title, mid, &sender, &orig, "edited");
                 }
             }
             TelegramEvent::MessageDeleted {
@@ -1137,11 +1392,9 @@ impl TelegramApp {
                     let mut captured = Vec::new();
                     if let Some(list) = self.histories.get_mut(&cid) {
                         for m in list.iter_mut() {
-                            if message_ids.contains(&m.id) {
-                                if self.settings.privacy.anti_delete_vault {
-                                    captured.push((m.id, m.sender_name.clone(), m.text.clone()));
-                                    m.deleted_in_vault = true;
-                                }
+                            if message_ids.contains(&m.id) && self.settings.privacy.anti_delete_vault {
+                                captured.push((m.id, m.sender_name.clone(), m.text.clone()));
+                                m.deleted_in_vault = true;
                             }
                         }
                         if !self.settings.privacy.anti_delete_vault {
@@ -1150,6 +1403,33 @@ impl TelegramApp {
                     }
                     for (mid, sender, txt) in captured {
                         self.record_vault(cid, &title, mid, &sender, &txt, "deleted");
+                    }
+                }
+            }
+            TelegramEvent::UserStatusChanged {
+                user_id,
+                online,
+                status_text,
+            } => {
+                if let Some(d) = self.dialogs.iter_mut().find(|d| d.id == user_id) {
+                    d.online = online;
+                    d.status_text = status_text;
+                }
+            }
+            TelegramEvent::ChatTyping { chat_id, status } => {
+                if let Some(d) = self.dialogs.iter_mut().find(|d| d.id == chat_id) {
+                    d.status_text = status;
+                }
+            }
+            TelegramEvent::MessagesReadOutbox { chat_id, max_id } => {
+                if let Some(d) = self.dialogs.iter_mut().find(|d| d.id == chat_id) {
+                    d.last_message_read = true;
+                }
+                if let Some(list) = self.histories.get_mut(&chat_id) {
+                    for m in list.iter_mut() {
+                        if m.outgoing && m.id <= max_id {
+                            m.read = true;
+                        }
                     }
                 }
             }
@@ -1219,114 +1499,139 @@ impl TelegramApp {
 
     fn view(&self) -> Element<'_, Message> {
         let palette = self.settings.customization.resolved_palette();
-        let rtl = self.i18n.is_rtl();
 
-        let selected_dialog = self
-            .selected_chat_id
-            .and_then(|id| self.dialogs.iter().find(|d| d.id == id));
-        let empty_msgs: &[ChatMessage] = &[];
-        let messages = self
-            .selected_chat_id
-            .and_then(|id| self.histories.get(&id).map(Vec::as_slice))
-            .unwrap_or(empty_msgs);
-
-        let reply_target = self
-            .reply_to_id
-            .and_then(|rid| messages.iter().find(|m| m.id == rid));
-        let edit_target = self
-            .editing_msg_id
-            .and_then(|eid| messages.iter().find(|m| m.id == eid));
-
-        let show_rail = self.settings.customization.folder_layout == FolderLayout::LeftRail;
-
-        let sidebar_pane = sidebar::sidebar_view(
-            &palette,
-            &self.i18n,
-            &self.dialogs,
-            &self.drafts,
-            &self.active_folder,
-            self.settings.customization.folder_layout,
-            self.selected_chat_id,
-            &self.search_query,
-            &self.auth_stage,
-            self.settings.customization.sidebar_width,
-            self.settings.customization.show_chat_avatars,
-        );
-
-        let chat_pane = chat::chat_view(
-            &palette,
-            &self.settings.customization,
-            &self.i18n,
-            selected_dialog,
-            messages,
-            &self.composer_text,
-            reply_target,
-            edit_target,
-            self.silent_send,
-            self.show_emoji_picker,
-            self.chat_search_open,
-            &self.chat_search_query,
-            self.info_panel_open,
-            self.settings.privacy.ghost_mode,
-        );
-
-        // Full RTL/LTR 4-pane mirroring!
-        let mut main_row = Row::new().width(Length::Fill).height(Length::Fill);
-
-        if rtl {
-            if self.info_panel_open {
-                if let Some(d) = selected_dialog {
-                    main_row = main_row.push(info_panel::info_panel_view(
-                        &palette,
-                        &self.i18n,
-                        d,
-                        messages,
-                        self.info_media_tab,
-                    ));
-                }
-            }
-            main_row = main_row.push(chat_pane).push(sidebar_pane);
-            if show_rail {
-                main_row = main_row.push(rail::folder_rail_view(
-                    &palette,
-                    &self.i18n,
-                    &self.dialogs,
-                    &self.active_folder,
-                    self.settings.privacy.ghost_mode,
-                    self.vault_entries.len(),
-                ));
-            }
+        let base_layer: Element<'_, Message> = if !self.is_in_main_shell() {
+            auth::sign_in_view(
+                &palette,
+                &self.i18n,
+                &self.settings,
+                &self.auth_stage,
+                self.sign_in_method,
+                self.qr_data.as_ref(),
+                &self.login_code,
+                &self.password_2fa,
+                self.show_sign_in_api_fields,
+            )
         } else {
-            if show_rail {
-                main_row = main_row.push(rail::folder_rail_view(
-                    &palette,
-                    &self.i18n,
-                    &self.dialogs,
-                    &self.active_folder,
-                    self.settings.privacy.ghost_mode,
-                    self.vault_entries.len(),
-                ));
-            }
-            main_row = main_row.push(sidebar_pane).push(chat_pane);
-            if self.info_panel_open {
-                if let Some(d) = selected_dialog {
-                    main_row = main_row.push(info_panel::info_panel_view(
+            let rtl = self.i18n.is_rtl();
+            let selected_dialog = self
+                .selected_chat_id
+                .and_then(|id| self.dialogs.iter().find(|d| d.id == id));
+            let empty_msgs: &[ChatMessage] = &[];
+            let messages = self
+                .selected_chat_id
+                .and_then(|id| self.histories.get(&id).map(Vec::as_slice))
+                .unwrap_or(empty_msgs);
+            let history_loading = self.selected_chat_id.is_some()
+                && self.history_loading_chat == self.selected_chat_id;
+            let has_more_history = self
+                .selected_chat_id
+                .map(|id| self.chats_with_more.contains(&id))
+                .unwrap_or(false);
+
+            let reply_target = self
+                .reply_to_id
+                .and_then(|rid| messages.iter().find(|m| m.id == rid));
+            let edit_target = self
+                .editing_msg_id
+                .and_then(|eid| messages.iter().find(|m| m.id == eid));
+
+            let show_rail = self.settings.customization.folder_layout == FolderLayout::LeftRail;
+
+            let sidebar_pane = sidebar::sidebar_view(
+                &palette,
+                &self.i18n,
+                &self.dialogs,
+                &self.global_results,
+                self.dialogs_loading,
+                &self.drafts,
+                &self.active_folder,
+                self.settings.customization.folder_layout,
+                self.selected_chat_id,
+                &self.search_query,
+                &self.auth_stage,
+                self.settings.customization.sidebar_width,
+                self.settings.customization.show_chat_avatars,
+            );
+
+            let chat_pane = chat::chat_view(
+                &palette,
+                &self.settings.customization,
+                &self.i18n,
+                selected_dialog,
+                messages,
+                history_loading,
+                has_more_history,
+                &self.composer_text,
+                reply_target,
+                edit_target,
+                self.silent_send,
+                self.show_emoji_picker,
+                self.chat_search_open,
+                &self.chat_search_query,
+                self.info_panel_open,
+                self.settings.privacy.ghost_mode,
+            );
+
+            let mut main_row = Row::new().width(Length::Fill).height(Length::Fill);
+
+            if rtl {
+                if self.info_panel_open {
+                    if let Some(d) = selected_dialog {
+                        main_row = main_row.push(info_panel::info_panel_view(
+                            &palette,
+                            &self.i18n,
+                            d,
+                            messages,
+                            self.info_media_tab,
+                        ));
+                    }
+                }
+                main_row = main_row.push(chat_pane).push(sidebar_pane);
+                if show_rail {
+                    main_row = main_row.push(rail::folder_rail_view(
                         &palette,
                         &self.i18n,
-                        d,
-                        messages,
-                        self.info_media_tab,
+                        &self.dialogs,
+                        &self.active_folder,
+                        self.settings.privacy.ghost_mode,
+                        self.vault_entries.len(),
                     ));
                 }
+            } else {
+                if show_rail {
+                    main_row = main_row.push(rail::folder_rail_view(
+                        &palette,
+                        &self.i18n,
+                        &self.dialogs,
+                        &self.active_folder,
+                        self.settings.privacy.ghost_mode,
+                        self.vault_entries.len(),
+                    ));
+                }
+                main_row = main_row.push(sidebar_pane).push(chat_pane);
+                if self.info_panel_open {
+                    if let Some(d) = selected_dialog {
+                        main_row = main_row.push(info_panel::info_panel_view(
+                            &palette,
+                            &self.i18n,
+                            d,
+                            messages,
+                            self.info_media_tab,
+                        ));
+                    }
+                }
             }
-        }
+
+            main_row.into()
+        };
 
         let mut layers = Stack::new()
-            .push(main_row)
+            .push(base_layer)
             .width(Length::Fill)
             .height(Length::Fill);
 
-        if self.drawer_open {
+        if self.drawer_open && self.is_in_main_shell() {
             layers = layers.push(modals::navigation_drawer(
                 &palette,
                 &self.i18n,

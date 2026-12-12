@@ -40,6 +40,7 @@ pub fn info_panel_view<'a>(
     let av = avatar_widget(
         dialog.id,
         dialog.avatar_initials.clone(),
+        dialog.avatar_path.as_deref(),
         dialog.kind,
         dialog.online,
         palette.online_dot,

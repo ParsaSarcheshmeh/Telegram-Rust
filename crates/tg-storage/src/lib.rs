@@ -130,8 +130,15 @@ pub struct AppSettings {
     pub active_account: String,
 }
 
+/// Public open-source Telegram Desktop client credentials (overridable via
+/// `TG_API_ID` / `TG_API_HASH` env vars or Settings -> Account & Login).
+pub const DEFAULT_TG_API_ID: &str = "2040";
+pub const DEFAULT_TG_API_HASH: &str = "b18441a1ff607e10a989891a5462e627";
+
 impl Default for AppSettings {
     fn default() -> Self {
+        let env_id = std::env::var("TG_API_ID").unwrap_or_default();
+        let env_hash = std::env::var("TG_API_HASH").unwrap_or_default();
         Self {
             language: Language::English,
             use_jalali_calendar: false,
@@ -140,8 +147,16 @@ impl Default for AppSettings {
             customization: CustomizationConfig::default(),
             privacy: PrivacyConfig::default(),
             proxy: ProxySettings::default(),
-            api_id: std::env::var("TG_API_ID").unwrap_or_default(),
-            api_hash: std::env::var("TG_API_HASH").unwrap_or_default(),
+            api_id: if env_id.is_empty() {
+                DEFAULT_TG_API_ID.into()
+            } else {
+                env_id
+            },
+            api_hash: if env_hash.is_empty() {
+                DEFAULT_TG_API_HASH.into()
+            } else {
+                env_hash
+            },
             last_phone: String::new(),
             active_account: "default".into(),
         }
@@ -237,16 +252,34 @@ impl LocalStore {
         self.data_dir.join(format!("session_{name}.session.json"))
     }
 
+    pub fn media_cache_dir(&self) -> PathBuf {
+        let p = self.data_dir.join("media_cache");
+        let _ = std::fs::create_dir_all(&p);
+        p
+    }
+
+    pub fn has_saved_session(&self, account_id: &str) -> bool {
+        let p = self.session_path(account_id);
+        std::fs::metadata(p).map(|m| m.len() > 64).unwrap_or(false)
+    }
+
     pub fn load_settings(&self) -> AppSettings {
         let res: Result<String, _> = self.conn.query_row(
             "SELECT value FROM kv_store WHERE key = 'app_settings'",
             [],
             |row| row.get(0),
         );
-        match res {
-            Ok(json) => serde_json::from_str(&json).unwrap_or_default(),
+        let mut settings = match res {
+            Ok(json) => serde_json::from_str::<AppSettings>(&json).unwrap_or_default(),
             Err(_) => AppSettings::default(),
+        };
+        if settings.api_id.trim().is_empty() {
+            settings.api_id = DEFAULT_TG_API_ID.into();
         }
+        if settings.api_hash.trim().is_empty() {
+            settings.api_hash = DEFAULT_TG_API_HASH.into();
+        }
+        settings
     }
 
     pub fn save_settings(&self, settings: &AppSettings) -> Result<(), StorageError> {

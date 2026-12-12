@@ -1,10 +1,14 @@
-//! Authentic circular Telegram Desktop peer avatars with full Persian/Arabic/Latin
-//! advanced text shaping and a crisp online status indicator ring.
+//! Authentic circular Telegram Desktop peer avatars:
+//! - Renders real downloaded Telegram profile photos when cached on disk
+//! - Falls back cleanly to crisp 7-color circles with Persian/Arabic/Latin initials
+//! - Draws live online green dot with cutout ring
+
+use std::path::Path;
 
 use iced::alignment::{Horizontal, Vertical};
 use iced::border::Radius;
-use iced::widget::{Space, Stack, container, text};
-use iced::{Background, Border, Color, Element, Font, Length};
+use iced::widget::{Space, Stack, container, image, text};
+use iced::{Background, Border, Color, ContentFit, Element, Font, Length};
 use tg_mtproto::ChatKind;
 use tg_theme::{Rgba, peer_color};
 
@@ -15,6 +19,7 @@ use crate::style::to_color;
 pub fn avatar_widget<'a>(
     peer_id: i64,
     initials: String,
+    avatar_path: Option<&Path>,
     kind: ChatKind,
     online: bool,
     online_dot_color: Rgba,
@@ -28,39 +33,60 @@ pub fn avatar_widget<'a>(
         peer_color(peer_id)
     };
 
-    let label = if kind == ChatKind::SavedMessages {
-        "★".to_string()
+    let avatar_core: Element<'a, Message> = if let Some(path) = avatar_path.filter(|p| p.exists()) {
+        container(
+            image(image::Handle::from_path(path))
+                .width(Length::Fixed(size))
+                .height(Length::Fixed(size))
+                .content_fit(ContentFit::Cover),
+        )
+        .width(Length::Fixed(size))
+        .height(Length::Fixed(size))
+        .clip(true)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(to_color(base))),
+            border: Border {
+                color: Color::from_rgba(1.0, 1.0, 1.0, 0.14),
+                width: 0.75,
+                radius: Radius::from(size * 0.5),
+            },
+            ..Default::default()
+        })
+        .into()
     } else {
-        initials
-    };
+        let label = if kind == ChatKind::SavedMessages {
+            "★".to_string()
+        } else {
+            initials
+        };
 
-    // Do NOT set `.align_x` on `text` directly: iced 0.14/cosmic-text double-offsets
-    // RTL/Persian glyphs when `text::align_x` is combined with container centering.
-    // Centering the shrink-wrapped `text` via the parent `container` works identically for LTR & RTL!
-    let circle = container(
-        text(label)
-            .size((size * 0.36).clamp(12.0, 28.0))
-            .wrapping(text::Wrapping::None)
-            .font(Font {
-                weight: iced::font::Weight::Bold,
-                ..Font::with_name("Vazirmatn")
-            })
-            .color(Color::WHITE),
-    )
-    .width(Length::Fixed(size))
-    .height(Length::Fixed(size))
-    .center_x(Length::Fixed(size))
-    .center_y(Length::Fixed(size))
-    .clip(true)
-    .style(move |_| container::Style {
-        background: Some(Background::Color(to_color(base))),
-        border: Border {
-            color: Color::from_rgba(1.0, 1.0, 1.0, 0.12),
-            width: 0.75,
-            radius: Radius::from(size * 0.5),
-        },
-        ..Default::default()
-    });
+        // Center via parent `container` (not `text::align_x`) so cosmic-text never double-offsets RTL.
+        container(
+            text(label)
+                .size((size * 0.36).clamp(12.0, 28.0))
+                .wrapping(text::Wrapping::None)
+                .font(Font {
+                    weight: iced::font::Weight::Bold,
+                    ..Font::with_name("Vazirmatn")
+                })
+                .color(Color::WHITE),
+        )
+        .width(Length::Fixed(size))
+        .height(Length::Fixed(size))
+        .center_x(Length::Fixed(size))
+        .center_y(Length::Fixed(size))
+        .clip(true)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(to_color(base))),
+            border: Border {
+                color: Color::from_rgba(1.0, 1.0, 1.0, 0.12),
+                width: 0.75,
+                radius: Radius::from(size * 0.5),
+            },
+            ..Default::default()
+        })
+        .into()
+    };
 
     if online && kind == ChatKind::Private {
         let dot_size = (size * 0.28).clamp(10.0, 14.0);
@@ -83,12 +109,12 @@ pub fn avatar_widget<'a>(
             .align_y(Vertical::Bottom);
 
         Stack::new()
-            .push(circle)
+            .push(avatar_core)
             .push(dot_layer)
             .width(Length::Fixed(size))
             .height(Length::Fixed(size))
             .into()
     } else {
-        circle.into()
+        avatar_core
     }
 }

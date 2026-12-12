@@ -35,6 +35,7 @@ pub fn navigation_drawer<'a>(
     let av = avatar_widget(
         me.id,
         tg_mtproto::DialogItem::initials_from_title(&me.display_name),
+        None,
         ChatKind::Private,
         true,
         palette.online_dot,
@@ -107,8 +108,8 @@ pub fn navigation_drawer<'a>(
         drawer_item(
             palette,
             "🔐",
-            i18n.t("settings.tab.account"),
-            Message::OpenSettings(SettingsTab::Account),
+            i18n.t("signin.welcome"),
+            Message::OpenSignInScreen,
         ),
     ]
     .spacing(3)
@@ -404,9 +405,9 @@ fn account_tab<'a>(
     password_2fa: &str,
 ) -> Element<'a, Message> {
     let status_text = match auth_stage {
+        AuthStage::SignIn => i18n.t("signin.welcome").to_string(),
         AuthStage::Demo => i18n.t("auth.mode_demo").to_string(),
-        AuthStage::Disconnected => i18n.t("auth.disconnected").to_string(),
-        AuthStage::Connecting => "Connecting via MTProto 2.0...".into(),
+        AuthStage::Connecting => i18n.t("signin.connecting").to_string(),
         AuthStage::AwaitingPhone => "Connected! Enter phone number or start QR Login.".into(),
         AuthStage::AwaitingCode { phone } => format!("Code sent to {phone}"),
         AuthStage::Awaiting2FA { hint } => format!("2FA Password required (hint: {hint})"),

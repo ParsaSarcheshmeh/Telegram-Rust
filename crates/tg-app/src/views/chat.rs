@@ -7,9 +7,9 @@
 
 use iced::alignment::Horizontal;
 use iced::widget::{
-    Column, Row, Space, Stack, button, column, container, row, scrollable, text, text_input,
+    Column, Row, Space, Stack, button, column, container, image, row, scrollable, text, text_input,
 };
-use iced::{Alignment, Element, Font, Length};
+use iced::{Alignment, ContentFit, Element, Font, Length};
 use tg_i18n::{I18n, is_text_rtl};
 use tg_mtproto::{ChatKind, ChatMessage, DialogItem, MediaAttachment};
 use tg_theme::{CustomizationConfig, TelegramPalette, peer_color};
@@ -53,6 +53,8 @@ pub fn chat_view<'a>(
     i18n: &'a I18n,
     dialog: Option<&DialogItem>,
     messages: &[ChatMessage],
+    history_loading: bool,
+    has_more_history: bool,
     composer_text: &str,
     reply_target: Option<&ChatMessage>,
     edit_target: Option<&ChatMessage>,
@@ -95,6 +97,7 @@ pub fn chat_view<'a>(
     let av = avatar_widget(
         dialog.id,
         dialog.avatar_initials.clone(),
+        dialog.avatar_path.as_deref(),
         dialog.kind,
         dialog.online,
         palette.online_dot,
@@ -309,7 +312,37 @@ pub fn chat_view<'a>(
         .padding([16, 20])
         .width(Length::Fill);
 
-    if filtered.is_empty() {
+    if history_loading {
+        let loading_pill = container(
+            text(i18n.t("chat.loading_messages"))
+                .size(12.5)
+                .color(to_color(palette.msg_service_text)),
+        )
+        .padding([6, 16])
+        .style({
+            let bg = palette.msg_service_bg;
+            move |_| pill_badge_style(bg, 14.0)
+        });
+        msg_col = msg_col.push(
+            container(loading_pill)
+                .width(Length::Fill)
+                .center_x(Length::Fill)
+                .padding([8, 0]),
+        );
+    } else if has_more_history && !filtered.is_empty() {
+        let load_btn = button(text(i18n.t("chat.load_older")).size(12))
+            .padding([6, 16])
+            .style(subtle_chip_button_style(palette, false))
+            .on_press(Message::LoadOlderMessages);
+        msg_col = msg_col.push(
+            container(load_btn)
+                .width(Length::Fill)
+                .center_x(Length::Fill)
+                .padding([4, 0]),
+        );
+    }
+
+    if filtered.is_empty() && !history_loading {
         let empty = container(
             text(i18n.t("chat.no_messages"))
                 .size(13)
@@ -800,91 +833,125 @@ fn render_media_card<'a>(
             caption_hint,
             width,
             height,
-            ..
-        } => container(
-            row![
+            local_path,
+        } => {
+            if let Some(path) = local_path.as_deref().filter(|p| p.exists()) {
                 container(
-                    text("IMG")
-                        .size(11)
-                        .font(Font {
-                            weight: iced::font::Weight::Bold,
-                            ..Font::with_name("Vazirmatn")
-                        })
-                        .color(to_color(tg_theme::Rgba::rgb(255, 255, 255)))
+                    image(image::Handle::from_path(path))
+                        .width(Length::Fill)
+                        .height(Length::Fixed(240.0))
+                        .content_fit(ContentFit::Cover),
                 )
-                .padding([10, 12])
-                .style({
-                    let acc = palette.accent;
-                    move |_| pill_badge_style(acc, 8.0)
-                }),
-                column![
-                    text(caption_hint.clone())
-                        .size(13)
-                        .font(Font {
-                            weight: iced::font::Weight::Bold,
-                            ..Font::with_name("Vazirmatn")
-                        })
-                        .color(to_color(palette.text_primary)),
-                    text(format!(
-                        "Photo • {}×{}",
-                        i18n.fmt_number(width),
-                        i18n.fmt_number(height)
-                    ))
-                    .size(11)
-                    .color(to_color(palette.text_secondary)),
-                ]
-                .spacing(2),
-            ]
-            .spacing(12)
-            .align_y(Alignment::Center),
-        )
-        .padding([12, 12])
-        .width(Length::Fill)
-        .style(move |_| card_style(card_bg, card_border, 10.0))
-        .into(),
+                .width(Length::Fill)
+                .clip(true)
+                .style(move |_| card_style(card_bg, card_border, 10.0))
+                .into()
+            } else {
+                container(
+                    row![
+                        container(
+                            text("IMG")
+                                .size(11)
+                                .font(Font {
+                                    weight: iced::font::Weight::Bold,
+                                    ..Font::with_name("Vazirmatn")
+                                })
+                                .color(to_color(tg_theme::Rgba::rgb(255, 255, 255)))
+                        )
+                        .padding([10, 12])
+                        .style({
+                            let acc = palette.accent;
+                            move |_| pill_badge_style(acc, 8.0)
+                        }),
+                        column![
+                            text(caption_hint.clone())
+                                .size(13)
+                                .font(Font {
+                                    weight: iced::font::Weight::Bold,
+                                    ..Font::with_name("Vazirmatn")
+                                })
+                                .color(to_color(palette.text_primary)),
+                            text(format!(
+                                "Photo • {}×{}",
+                                i18n.fmt_number(width),
+                                i18n.fmt_number(height)
+                            ))
+                            .size(11)
+                            .color(to_color(palette.text_secondary)),
+                        ]
+                        .spacing(2),
+                    ]
+                    .spacing(12)
+                    .align_y(Alignment::Center),
+                )
+                .padding([12, 12])
+                .width(Length::Fill)
+                .style(move |_| card_style(card_bg, card_border, 10.0))
+                .into()
+            }
+        }
 
         MediaAttachment::Document {
             file_name,
             size_label,
             mime,
-            ..
-        } => container(
-            row![
-                container(
-                    text("FILE")
-                        .size(10)
-                        .font(Font {
-                            weight: iced::font::Weight::Bold,
-                            ..Font::with_name("Vazirmatn")
-                        })
-                        .color(to_color(tg_theme::Rgba::rgb(255, 255, 255)))
-                )
-                .padding([10, 10])
-                .style({
-                    let acc = palette.accent;
-                    move |_| pill_badge_style(acc, 18.0)
-                }),
-                column![
-                    text(file_name.clone())
-                        .size(13)
-                        .font(Font {
-                            weight: iced::font::Weight::Bold,
-                            ..Font::with_name("Vazirmatn")
-                        })
-                        .color(to_color(palette.text_primary)),
-                    text(format!("{size_label} • {mime}"))
-                        .size(11)
-                        .color(to_color(palette.text_secondary)),
+            local_path,
+        } => {
+            let action_label = if local_path.as_deref().is_some_and(|p| p.exists()) {
+                i18n.t("chat.open_file")
+            } else {
+                i18n.t("chat.download")
+            };
+            button(
+                row![
+                    container(
+                        text("FILE")
+                            .size(10)
+                            .font(Font {
+                                weight: iced::font::Weight::Bold,
+                                ..Font::with_name("Vazirmatn")
+                            })
+                            .color(to_color(tg_theme::Rgba::rgb(255, 255, 255)))
+                    )
+                    .padding([10, 10])
+                    .style({
+                        let acc = palette.accent;
+                        move |_| pill_badge_style(acc, 18.0)
+                    }),
+                    column![
+                        text(file_name.clone())
+                            .size(13)
+                            .font(Font {
+                                weight: iced::font::Weight::Bold,
+                                ..Font::with_name("Vazirmatn")
+                            })
+                            .color(to_color(palette.text_primary)),
+                        text(format!("{size_label} • {mime}"))
+                            .size(11)
+                            .color(to_color(palette.text_secondary)),
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
+                    container(
+                        text(action_label)
+                            .size(11)
+                            .color(to_color(palette.accent))
+                    )
+                    .padding([4, 9])
+                    .style({
+                        let bg = palette.accent.with_alpha(0.14);
+                        move |_| pill_badge_style(bg, 10.0)
+                    }),
                 ]
-                .spacing(2),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center),
-        )
-        .padding([8, 10])
-        .width(Length::Fill)
-        .style(move |_| card_style(card_bg, card_border, 10.0))
-        .into(),
+                .spacing(10)
+                .align_y(Alignment::Center),
+            )
+            .padding([8, 10])
+            .width(Length::Fill)
+            .style(icon_button_style(palette, false))
+            .on_press(Message::DownloadDocument(msg_id, file_name.clone()))
+            .into()
+        }
 
         MediaAttachment::VoiceNote {
             duration_secs,

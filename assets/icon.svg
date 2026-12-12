@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="tgBg" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#37aee2"/>
+      <stop offset="100%" stop-color="#1e96c8"/>
+    </linearGradient>
+    <linearGradient id="planeShadow" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#c8daea"/>
+      <stop offset="100%" stop-color="#a9c9dd"/>
+    </linearGradient>
+  </defs>
+  <circle cx="128" cy="128" r="120" fill="url(#tgBg)"/>
+  <!-- Classic Telegram paper plane -->
+  <path d="M56 126.5 L186 76.5 C192 74.2 197.2 77.9 195.2 87 L173 191.5 C171.4 199 167 200.8 160.8 197.3 L127 172.4 L110.7 188.1 C108.9 189.9 107.4 191.4 103.9 191.4 L106.3 157 L169 100.4 C171.7 98 168.4 96.7 164.8 99.1 L87.4 147.8 L54 137.4 C46.8 135.1 46.6 130.2 56 126.5 Z" fill="#ffffff"/>
+  <path d="M103.9 191.4 L106.3 157 L169 100.4 L87.4 147.8 L99.8 187.5 C100.6 190 102 191.4 103.9 191.4 Z" fill="url(#planeShadow)" opacity="0.65"/>
+</svg>
