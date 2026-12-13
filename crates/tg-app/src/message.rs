@@ -1,7 +1,7 @@
 //! Complete Elm-architecture Message enum for Telegram-Rust.
 
 use tg_i18n::Language;
-use tg_mtproto::{ChatFolder, Country};
+use tg_mtproto::{ChatFolder, Country, TelegramDocRef};
 use tg_storage::ProxyKind;
 use tg_theme::{FolderLayout, MessageDensity, Rgba, ThemePreset, WallpaperStyle};
 
@@ -98,8 +98,9 @@ pub enum Message {
     ToggleEmojiPicker,
     SelectPickerTab(PickerTab),
     InsertEmoji(String),
-    SendBuiltinSticker(&'static str),
-    SendBuiltinGif(&'static str),
+    SelectStickerPack(i64),
+    SendRealDocument(TelegramDocRef),
+    RefreshStickersAndGifs,
     AttachFile,
     StartReply(i32),
     CancelReplyOrEdit,

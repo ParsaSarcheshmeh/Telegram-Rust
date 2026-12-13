@@ -35,7 +35,8 @@ use crate::phone::normalize_digits;
 use crate::session::FileSession;
 use crate::types::{
     AccountProfile, AuthStage, ChatKind, ChatMessage, DialogItem, MediaAttachment, PollOption,
-    ReactionCount, TelegramCommand, TelegramEvent,
+    ReactionCount, SavedGifItem, StickerItem, StickerPack, TelegramCommand, TelegramDocRef,
+    TelegramEvent,
 };
 
 struct ActiveConnection {
@@ -802,6 +803,252 @@ pub fn spawn_mtproto_actor() -> (
                     }
                 }
 
+                TelegramCommand::LoadStickerPacks => {
+                    if let Some(conn) = active.as_ref() {
+                        let client = conn.client.clone();
+                        let tx = evt_tx.clone();
+                        let cache_dir = conn.media_cache_dir.clone();
+                        tokio::spawn(async move {
+                            let mut packs: Vec<StickerPack> = Vec::new();
+                            let mut seen_ids = std::collections::HashSet::new();
+
+                            // 1. User's own installed Telegram sticker packs
+                            if let Ok(tl::enums::messages::AllStickers::Stickers(all)) = client
+                                .invoke(&tl::functions::messages::GetAllStickers { hash: 0 })
+                                .await
+                            {
+                                for s in all.sets {
+                                    let tl::enums::StickerSet::Set(set) = s;
+                                    if !set.emojis && !set.masks && seen_ids.insert(set.id) {
+                                        packs.push(StickerPack {
+                                            id: set.id,
+                                            access_hash: set.access_hash,
+                                            short_name: set.short_name,
+                                            title: set.title,
+                                            stickers: Vec::new(),
+                                            loaded: false,
+                                        });
+                                    }
+                                }
+                            }
+
+                            // 2. Official Telegram Featured Sticker Packs (so every account has official sets!)
+                            if let Ok(tl::enums::messages::FeaturedStickers::Stickers(feat)) =
+                                client
+                                    .invoke(&tl::functions::messages::GetFeaturedStickers {
+                                        hash: 0,
+                                    })
+                                    .await
+                            {
+                                for covered in feat.sets.into_iter().take(12) {
+                                    let tl::enums::StickerSet::Set(set) = covered.set();
+                                    if !set.emojis && !set.masks && seen_ids.insert(set.id) {
+                                        packs.push(StickerPack {
+                                            id: set.id,
+                                            access_hash: set.access_hash,
+                                            short_name: set.short_name,
+                                            title: set.title,
+                                            stickers: Vec::new(),
+                                            loaded: false,
+                                        });
+                                    }
+                                }
+                            }
+
+                            let first_pack = packs.first().map(|p| (p.id, p.access_hash));
+                            let _ = tx.send(TelegramEvent::StickerPacksLoaded(packs));
+
+                            if let Some((pid, hash)) = first_pack {
+                                fetch_and_download_sticker_pack(
+                                    &client,
+                                    &tx,
+                                    &cache_dir,
+                                    pid,
+                                    hash,
+                                )
+                                .await;
+                            }
+                        });
+                    }
+                }
+
+                TelegramCommand::LoadStickerPackStickers {
+                    pack_id,
+                    access_hash,
+                } => {
+                    if let Some(conn) = active.as_ref() {
+                        let client = conn.client.clone();
+                        let tx = evt_tx.clone();
+                        let cache_dir = conn.media_cache_dir.clone();
+                        tokio::spawn(async move {
+                            fetch_and_download_sticker_pack(
+                                &client,
+                                &tx,
+                                &cache_dir,
+                                pack_id,
+                                access_hash,
+                            )
+                            .await;
+                        });
+                    }
+                }
+
+                TelegramCommand::LoadSavedGifs => {
+                    if let Some(conn) = active.as_ref() {
+                        let client = conn.client.clone();
+                        let tx = evt_tx.clone();
+                        let cache_dir = conn.media_cache_dir.clone();
+                        tokio::spawn(async move {
+                            if let Ok(tl::enums::messages::SavedGifs::Gifs(saved)) = client
+                                .invoke(&tl::functions::messages::GetSavedGifs { hash: 0 })
+                                .await
+                            {
+                                let gifs_dir = cache_dir.join("saved_gifs");
+                                let _ = std::fs::create_dir_all(&gifs_dir);
+                                let mut items = Vec::new();
+                                let mut download_jobs: Vec<(i64, tl::enums::Document, PathBuf)> =
+                                    Vec::new();
+
+                                for raw_doc in saved.gifs.into_iter().take(24) {
+                                    if let tl::enums::Document::Document(ref d) = raw_doc {
+                                        let ext = if d.mime_type.contains("gif") {
+                                            "gif"
+                                        } else {
+                                            "mp4"
+                                        };
+                                        let dest = gifs_dir.join(format!("{}.{ext}", d.id));
+                                        let ready = file_non_empty(&dest);
+                                        let (mut w, mut h) = (280u32, 180u32);
+                                        for attr in &d.attributes {
+                                            if let tl::enums::DocumentAttribute::Video(v) = attr {
+                                                w = v.w.max(120) as u32;
+                                                h = v.h.max(90) as u32;
+                                            }
+                                        }
+                                        items.push(SavedGifItem {
+                                            doc_ref: TelegramDocRef {
+                                                id: d.id,
+                                                access_hash: d.access_hash,
+                                                file_reference: d.file_reference.clone(),
+                                            },
+                                            width: w,
+                                            height: h,
+                                            mime: d.mime_type.clone(),
+                                            local_path: if ready { Some(dest.clone()) } else { None },
+                                        });
+                                        if !ready && d.size <= 10 * 1024 * 1024 {
+                                            download_jobs.push((d.id, raw_doc, dest));
+                                        }
+                                    }
+                                }
+
+                                let _ = tx.send(TelegramEvent::SavedGifsLoaded(items));
+
+                                for (doc_id, raw_doc, dest) in download_jobs {
+                                    let doc = grammers_client::media::Document::from_raw_media(
+                                        tl::types::MessageMediaDocument {
+                                            nopremium: false,
+                                            spoiler: false,
+                                            video: false,
+                                            round: false,
+                                            voice: false,
+                                            document: Some(raw_doc),
+                                            alt_documents: None,
+                                            video_cover: None,
+                                            video_timestamp: None,
+                                            ttl_seconds: None,
+                                        },
+                                    );
+                                    if client.download_media(&doc, &dest).await.is_ok()
+                                        && file_non_empty(&dest)
+                                    {
+                                        let _ = tx.send(TelegramEvent::SavedGifDownloaded {
+                                            doc_id,
+                                            path: dest,
+                                        });
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+
+                TelegramCommand::SendStickerOrGif {
+                    chat_id,
+                    doc_ref,
+                    silent,
+                } => {
+                    if let Some(conn) = active.as_ref() {
+                        if let Some(&peer_ref) = conn.peer_refs.get(&chat_id) {
+                            let random_id = chrono::Utc::now()
+                                .timestamp_nanos_opt()
+                                .unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
+                            let req = tl::functions::messages::SendMedia {
+                                silent,
+                                background: false,
+                                clear_draft: false,
+                                noforwards: false,
+                                update_stickersets_order: true,
+                                invert_media: false,
+                                allow_paid_floodskip: false,
+                                peer: peer_ref.into(),
+                                reply_to: None,
+                                media: tl::enums::InputMedia::Document(
+                                    tl::types::InputMediaDocument {
+                                        spoiler: false,
+                                        id: tl::enums::InputDocument::Document(
+                                            tl::types::InputDocument {
+                                                id: doc_ref.id,
+                                                access_hash: doc_ref.access_hash,
+                                                file_reference: doc_ref.file_reference,
+                                            },
+                                        ),
+                                        video_cover: None,
+                                        video_timestamp: None,
+                                        ttl_seconds: None,
+                                        query: None,
+                                    },
+                                ),
+                                message: String::new(),
+                                random_id,
+                                reply_markup: None,
+                                entities: None,
+                                schedule_date: None,
+                                schedule_repeat_period: None,
+                                send_as: None,
+                                quick_reply_shortcut: None,
+                                effect: None,
+                                allow_paid_stars: None,
+                                suggested_post: None,
+                            };
+                            match conn.client.invoke(&req).await {
+                                Ok(_) => {
+                                    // Immediately fetch the newly sent sticker/GIF so it renders instantaneously in chat!
+                                    let mut iter = conn.client.iter_messages(peer_ref).limit(1);
+                                    if let Ok(Some(sent)) = iter.next().await {
+                                        spawn_media_download_if_needed(
+                                            &conn.client,
+                                            &evt_tx,
+                                            &conn.media_cache_dir,
+                                            chat_id,
+                                            &sent,
+                                        );
+                                        let _ = evt_tx.send(TelegramEvent::MessageIncoming(
+                                            convert_message(chat_id, &sent, &conn.media_cache_dir),
+                                        ));
+                                    }
+                                }
+                                Err(e) => {
+                                    let _ = evt_tx.send(TelegramEvent::Toast {
+                                        message: format!("Send sticker/GIF failed: {e}"),
+                                        is_error: true,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+
                 TelegramCommand::InvokeRawPing => {
                     if let Some(conn) = active.as_ref() {
                         let ping = tl::functions::Ping {
@@ -1328,7 +1575,11 @@ fn convert_message(
                 caption_hint: "Photo".into(),
                 width: 800,
                 height: 600,
-                local_path: if cached.exists() { Some(cached) } else { None },
+                local_path: if file_non_empty(&cached) {
+                    Some(cached)
+                } else {
+                    None
+                },
             })
         }
         Media::Document(doc) => {
@@ -1352,7 +1603,11 @@ fn convert_message(
                     height,
                     duration_secs,
                     mime: mime.to_string(),
-                    local_path: if cached.exists() { Some(cached) } else { None },
+                    local_path: if file_non_empty(&cached) {
+                    Some(cached)
+                } else {
+                    None
+                },
                 });
             }
 
@@ -1398,13 +1653,8 @@ fn convert_message(
         }
         Media::Sticker(st) => {
             let mime = st.document.mime_type().unwrap_or("image/webp").to_string();
-            let ext = if mime.contains("webm") {
-                "webm"
-            } else if mime.contains("tgsticker") {
-                "tgs"
-            } else {
-                "webp"
-            };
+            let name = st.document.name().unwrap_or("");
+            let ext = sticker_ext(&mime, name, st.is_animated());
             let cached = media_cache_dir
                 .join("stickers")
                 .join(format!("{chat_id}_{msg_id}.{ext}"));
@@ -1412,7 +1662,11 @@ fn convert_message(
                 emoji: st.emoji().to_string(),
                 pack_name: "Sticker".into(),
                 mime,
-                local_path: if cached.exists() { Some(cached) } else { None },
+                local_path: if file_non_empty(&cached) {
+                    Some(cached)
+                } else {
+                    None
+                },
             })
         }
         Media::Poll(poll) => {
@@ -1611,6 +1865,107 @@ fn extract_video_meta(raw: &tl::enums::Message) -> (u32, u32, u32) {
     (320, 240, 2)
 }
 
+fn file_non_empty(path: &std::path::Path) -> bool {
+    std::fs::metadata(path)
+        .map(|m| m.len() > 0)
+        .unwrap_or(false)
+}
+
+fn sticker_ext(mime: &str, name: &str, is_animated: bool) -> &'static str {
+    let lower_name = name.to_lowercase();
+    if mime.contains("webm") || lower_name.ends_with(".webm") {
+        "webm"
+    } else if mime.contains("tgsticker") || lower_name.ends_with(".tgs") || is_animated {
+        "tgs"
+    } else {
+        "webp"
+    }
+}
+
+async fn fetch_and_download_sticker_pack(
+    client: &Client,
+    tx: &mpsc::UnboundedSender<TelegramEvent>,
+    cache_dir: &std::path::Path,
+    pack_id: i64,
+    access_hash: i64,
+) {
+    let req = tl::functions::messages::GetStickerSet {
+        stickerset: tl::enums::InputStickerSet::Id(tl::types::InputStickerSetId {
+            id: pack_id,
+            access_hash,
+        }),
+        hash: 0,
+    };
+    let Ok(tl::enums::messages::StickerSet::Set(ss)) = client.invoke(&req).await else {
+        return;
+    };
+
+    let pack_dir = cache_dir.join("sticker_packs").join(pack_id.to_string());
+    let _ = std::fs::create_dir_all(&pack_dir);
+
+    let mut stickers = Vec::new();
+    let mut download_jobs: Vec<(i64, tl::enums::Document, PathBuf)> = Vec::new();
+
+    for raw_doc in ss.documents.into_iter().take(28) {
+        if let tl::enums::Document::Document(ref d) = raw_doc {
+            let mut emoji = String::new();
+            let mut file_name = String::new();
+            let mut animated = false;
+            for attr in &d.attributes {
+                match attr {
+                    tl::enums::DocumentAttribute::Sticker(st) => emoji = st.alt.clone(),
+                    tl::enums::DocumentAttribute::Filename(f) => file_name = f.file_name.clone(),
+                    tl::enums::DocumentAttribute::Animated => animated = true,
+                    _ => {}
+                }
+            }
+            let ext = sticker_ext(&d.mime_type, &file_name, animated);
+            let dest = pack_dir.join(format!("{}.{ext}", d.id));
+            let ready = file_non_empty(&dest);
+            stickers.push(StickerItem {
+                doc_ref: TelegramDocRef {
+                    id: d.id,
+                    access_hash: d.access_hash,
+                    file_reference: d.file_reference.clone(),
+                },
+                emoji,
+                mime: d.mime_type.clone(),
+                ext: ext.to_string(),
+                local_path: if ready { Some(dest.clone()) } else { None },
+            });
+            if !ready && d.size <= 4 * 1024 * 1024 {
+                download_jobs.push((d.id, raw_doc, dest));
+            }
+        }
+    }
+
+    let _ = tx.send(TelegramEvent::StickerPackStickersLoaded { pack_id, stickers });
+
+    for (doc_id, raw_doc, dest) in download_jobs {
+        let doc = grammers_client::media::Document::from_raw_media(
+            tl::types::MessageMediaDocument {
+                nopremium: false,
+                spoiler: false,
+                video: false,
+                round: false,
+                voice: false,
+                document: Some(raw_doc),
+                alt_documents: None,
+                video_cover: None,
+                video_timestamp: None,
+                ttl_seconds: None,
+            },
+        );
+        if client.download_media(&doc, &dest).await.is_ok() && file_non_empty(&dest) {
+            let _ = tx.send(TelegramEvent::PackStickerDownloaded {
+                pack_id,
+                doc_id,
+                path: dest,
+            });
+        }
+    }
+}
+
 fn spawn_media_download_if_needed(
     client: &Client,
     evt_tx: &mpsc::UnboundedSender<TelegramEvent>,
@@ -1624,11 +1979,11 @@ fn spawn_media_download_if_needed(
             let dir = media_cache_dir.join("photos");
             let _ = std::fs::create_dir_all(&dir);
             let dest = dir.join(format!("{chat_id}_{msg_id}.jpg"));
-            if !dest.exists() {
+            if !file_non_empty(&dest) {
                 let c = client.clone();
                 let tx = evt_tx.clone();
                 tokio::spawn(async move {
-                    if c.download_media(&photo, &dest).await.is_ok() {
+                    if c.download_media(&photo, &dest).await.is_ok() && file_non_empty(&dest) {
                         let _ = tx.send(TelegramEvent::MediaDownloaded {
                             chat_id,
                             message_id: msg_id,
@@ -1642,19 +1997,14 @@ fn spawn_media_download_if_needed(
             let dir = media_cache_dir.join("stickers");
             let _ = std::fs::create_dir_all(&dir);
             let mime = st.document.mime_type().unwrap_or("image/webp");
-            let ext = if mime.contains("webm") {
-                "webm"
-            } else if mime.contains("tgsticker") {
-                "tgs"
-            } else {
-                "webp"
-            };
+            let name = st.document.name().unwrap_or("");
+            let ext = sticker_ext(mime, name, st.is_animated());
             let dest = dir.join(format!("{chat_id}_{msg_id}.{ext}"));
-            if !dest.exists() {
+            if !file_non_empty(&dest) {
                 let c = client.clone();
                 let tx = evt_tx.clone();
                 tokio::spawn(async move {
-                    if c.download_media(&st.document, &dest).await.is_ok() {
+                    if c.download_media(&st.document, &dest).await.is_ok() && file_non_empty(&dest) {
                         let _ = tx.send(TelegramEvent::MediaDownloaded {
                             chat_id,
                             message_id: msg_id,
@@ -1668,16 +2018,16 @@ fn spawn_media_download_if_needed(
             let mime = doc.mime_type().unwrap_or("");
             let is_anim = is_animated_doc(&m.raw, mime);
             let is_voice = is_voice_doc(&m.raw);
-            if is_anim && doc.size().unwrap_or(0) <= 12 * 1024 * 1024 {
+            if is_anim && doc.size().unwrap_or(0) <= 16 * 1024 * 1024 {
                 let dir = media_cache_dir.join("gifs");
                 let _ = std::fs::create_dir_all(&dir);
                 let ext = if mime.contains("gif") { "gif" } else { "mp4" };
                 let dest = dir.join(format!("{chat_id}_{msg_id}.{ext}"));
-                if !dest.exists() {
+                if !file_non_empty(&dest) {
                     let c = client.clone();
                     let tx = evt_tx.clone();
                     tokio::spawn(async move {
-                        if c.download_media(&doc, &dest).await.is_ok() {
+                        if c.download_media(&doc, &dest).await.is_ok() && file_non_empty(&dest) {
                             let _ = tx.send(TelegramEvent::MediaDownloaded {
                                 chat_id,
                                 message_id: msg_id,
@@ -1690,11 +2040,11 @@ fn spawn_media_download_if_needed(
                 let dir = media_cache_dir.join("voice");
                 let _ = std::fs::create_dir_all(&dir);
                 let dest = dir.join(format!("{chat_id}_{msg_id}.ogg"));
-                if !dest.exists() {
+                if !file_non_empty(&dest) {
                     let c = client.clone();
                     let tx = evt_tx.clone();
                     tokio::spawn(async move {
-                        if c.download_media(&doc, &dest).await.is_ok() {
+                        if c.download_media(&doc, &dest).await.is_ok() && file_non_empty(&dest) {
                             let _ = tx.send(TelegramEvent::MediaDownloaded {
                                 chat_id,
                                 message_id: msg_id,

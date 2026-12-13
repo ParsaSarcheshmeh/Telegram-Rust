@@ -215,6 +215,41 @@ pub enum AuthStage {
     Authorized(AccountProfile),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TelegramDocRef {
+    pub id: i64,
+    pub access_hash: i64,
+    pub file_reference: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StickerItem {
+    pub doc_ref: TelegramDocRef,
+    pub emoji: String,
+    pub mime: String,
+    pub ext: String,
+    pub local_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StickerPack {
+    pub id: i64,
+    pub access_hash: i64,
+    pub short_name: String,
+    pub title: String,
+    pub stickers: Vec<StickerItem>,
+    pub loaded: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedGifItem {
+    pub doc_ref: TelegramDocRef,
+    pub width: u32,
+    pub height: u32,
+    pub mime: String,
+    pub local_path: Option<PathBuf>,
+}
+
 /// Commands sent from UI to the background MTProto actor.
 #[derive(Debug, Clone)]
 pub enum TelegramCommand {
@@ -308,6 +343,17 @@ pub enum TelegramCommand {
         chat_id: i64,
         ghost_mode: bool,
     },
+    LoadStickerPacks,
+    LoadStickerPackStickers {
+        pack_id: i64,
+        access_hash: i64,
+    },
+    LoadSavedGifs,
+    SendStickerOrGif {
+        chat_id: i64,
+        doc_ref: TelegramDocRef,
+        silent: bool,
+    },
     InvokeRawPing,
     InvokeRawGetConfig,
     ResolveUsername {
@@ -360,6 +406,21 @@ pub enum TelegramEvent {
     MessagesReadOutbox {
         chat_id: i64,
         max_id: i32,
+    },
+    StickerPacksLoaded(Vec<StickerPack>),
+    StickerPackStickersLoaded {
+        pack_id: i64,
+        stickers: Vec<StickerItem>,
+    },
+    PackStickerDownloaded {
+        pack_id: i64,
+        doc_id: i64,
+        path: PathBuf,
+    },
+    SavedGifsLoaded(Vec<SavedGifItem>),
+    SavedGifDownloaded {
+        doc_id: i64,
+        path: PathBuf,
     },
     RawApiResponse {
         method: String,

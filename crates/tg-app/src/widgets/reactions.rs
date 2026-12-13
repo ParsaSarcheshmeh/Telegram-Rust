@@ -219,6 +219,7 @@ impl<'a, Message> canvas::Program<Message> for ReactionCanvasProgram<'a> {
                 position: Point::new(cx - 10.5 * pop_scale, float_y - 11.5 * pop_scale),
                 color: Color::from_rgba(1.0, 1.0, 1.0, fade),
                 size: iced::Pixels(21.0 * pop_scale),
+                font: crate::widgets::icons::emoji_font(),
                 ..canvas::Text::default()
             });
         }

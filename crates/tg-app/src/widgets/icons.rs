@@ -173,3 +173,88 @@ pub fn unread_dot<'a>(size: f32, color: Rgba) -> svg::Svg<'a> {
         color,
     )
 }
+
+pub fn reply<'a>(size: f32, color: Rgba) -> svg::Svg<'a> {
+    icon_svg(
+        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>"#,
+        size,
+        color,
+    )
+}
+
+pub fn copy<'a>(size: f32, color: Rgba) -> svg::Svg<'a> {
+    icon_svg(
+        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>"#,
+        size,
+        color,
+    )
+}
+
+pub fn forward<'a>(size: f32, color: Rgba) -> svg::Svg<'a> {
+    icon_svg(
+        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 14 20 9 15 4"/><path d="M4 20v-7a4 4 0 0 1 4-4h12"/></svg>"#,
+        size,
+        color,
+    )
+}
+
+pub fn edit<'a>(size: f32, color: Rgba) -> svg::Svg<'a> {
+    icon_svg(
+        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>"#,
+        size,
+        color,
+    )
+}
+
+pub fn trash<'a>(size: f32, color: Rgba) -> svg::Svg<'a> {
+    icon_svg(
+        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>"#,
+        size,
+        color,
+    )
+}
+
+pub fn download<'a>(size: f32, color: Rgba) -> svg::Svg<'a> {
+    icon_svg(
+        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>"#,
+        size,
+        color,
+    )
+}
+
+pub fn bell_off<'a>(size: f32, color: Rgba) -> svg::Svg<'a> {
+    icon_svg(
+        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13.73 21a2 2 0 0 1-3.46 0"/><path d="M18.63 13A17.89 17.89 0 0 1 18 8"/><path d="M6.26 6.26A5.86 5.86 0 0 0 6 8c0 7-3 9-3 9h14"/><path d="M18 8a6 6 0 0 0-9.33-5"/><line x1="1" y1="1" x2="23" y2="23"/></svg>"#,
+        size,
+        color,
+    )
+}
+
+pub fn check_circle<'a>(size: f32, color: Rgba) -> svg::Svg<'a> {
+    icon_svg(
+        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="9 12 11 14 15 10"/></svg>"#,
+        size,
+        color,
+    )
+}
+
+pub fn info_circle<'a>(size: f32, color: Rgba) -> svg::Svg<'a> {
+    icon_svg(
+        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>"#,
+        size,
+        color,
+    )
+}
+
+pub fn sticker<'a>(size: f32, color: Rgba) -> svg::Svg<'a> {
+    icon_svg(
+        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15.5 3H5a2 2 0 0 0-2 2v14c0 1.1.9 2 2 2h14a2 2 0 0 0 2-2V8.5L15.5 3Z"/><path d="M15 3v6h6"/></svg>"#,
+        size,
+        color,
+    )
+}
+
+/// Full-color system emoji font so emojis never fall back to monochrome symbol outlines!
+pub fn emoji_font() -> iced::Font {
+    iced::Font::with_name("Noto Color Emoji")
+}

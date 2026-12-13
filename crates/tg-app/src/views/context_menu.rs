@@ -1,5 +1,7 @@
 //! Authentic Telegram Desktop Right-Click Context Menus:
-//! - Message Context Menu: Quick-Reaction Emoji Strip + Reply, Copy, Pin/Unpin, Forward, Edit, Open Media, Delete
+//! - Crisp uniform Telegram SVG vector icons (zero mismatched unicode glyphs!)
+//! - Full-color emoji Quick-Reaction strip using Noto Color Emoji
+//! - Message Context Menu: Quick Reactions + Reply, Copy, Pin/Unpin, Forward, Edit, Save Media, Delete
 //! - Chat / Channel Context Menu: Pin/Unpin to Top, Mark Read/Unread, Mute/Unmute, Archive/Unarchive, View Info
 
 use iced::widget::{
@@ -12,6 +14,7 @@ use tg_theme::TelegramPalette;
 
 use crate::message::Message;
 use crate::style::{icon_button_style, modal_card_style, pill_badge_style, to_color};
+use crate::widgets::icons;
 
 const QUICK_REACTIONS: &[&str] = &["👍", "❤️", "🔥", "🥰", "👏", "😁", "🤔", "🤯", "🎉"];
 
@@ -26,29 +29,28 @@ pub fn message_context_menu<'a>(
     let menu_h = if msg.outgoing { 320.0_f32 } else { 285.0_f32 };
     let (left, top) = clamp_menu_pos(anchor, menu_w, menu_h, window_size);
 
-    // 1. Floating Telegram Quick-Reaction Emoji Pill right above the menu card!
+    // 1. Floating Telegram Quick-Reaction Emoji Pill right above the menu card (100% full-color!)
     let mut rx_row = Row::new().spacing(2).align_y(Alignment::Center);
     for &emoji in QUICK_REACTIONS {
         rx_row = rx_row.push(
-            button(text(emoji).size(17))
+            button(text(emoji).font(icons::emoji_font()).size(17))
                 .padding([4, 5])
                 .style(icon_button_style(palette, false))
                 .on_press(Message::ToggleReaction(msg.id, emoji.to_string())),
         );
     }
-    let rx_bar = container(rx_row)
-        .padding([4, 8])
-        .style({
-            let p = palette.clone();
-            move |_| modal_card_style(&p)
-        });
+    let rx_bar = container(rx_row).padding([4, 8]).style({
+        let p = palette.clone();
+        move |_| modal_card_style(&p)
+    });
 
-    // 2. Action items card
+    // 2. Action items card with crisp Telegram SVG icons
+    let icon_col = palette.text_secondary;
     let mut items = Column::new().spacing(2).padding([6, 6]);
 
     items = items.push(menu_row(
         palette,
-        "↩",
+        icons::reply(16.0, icon_col).into(),
         i18n.t("ctx.reply"),
         palette.text_primary,
         Message::StartReply(msg.id),
@@ -57,7 +59,7 @@ pub fn message_context_menu<'a>(
     if !msg.text.is_empty() {
         items = items.push(menu_row(
             palette,
-            "📋",
+            icons::copy(16.0, icon_col).into(),
             i18n.t("ctx.copy"),
             palette.text_primary,
             Message::CopyMessageText(msg.id),
@@ -67,7 +69,7 @@ pub fn message_context_menu<'a>(
     if msg.pinned {
         items = items.push(menu_row(
             palette,
-            "📌",
+            icons::pin(16.0, icon_col).into(),
             i18n.t("ctx.unpin"),
             palette.text_primary,
             Message::UnpinMessage(msg.id),
@@ -75,7 +77,7 @@ pub fn message_context_menu<'a>(
     } else {
         items = items.push(menu_row(
             palette,
-            "📌",
+            icons::pin(16.0, icon_col).into(),
             i18n.t("ctx.pin"),
             palette.text_primary,
             Message::PinMessage(msg.id),
@@ -84,7 +86,7 @@ pub fn message_context_menu<'a>(
 
     items = items.push(menu_row(
         palette,
-        "↪",
+        icons::forward(16.0, icon_col).into(),
         i18n.t("ctx.forward"),
         palette.text_primary,
         Message::OpenForwardModal(msg.id),
@@ -93,7 +95,7 @@ pub fn message_context_menu<'a>(
     if msg.outgoing {
         items = items.push(menu_row(
             palette,
-            "✎",
+            icons::edit(16.0, icon_col).into(),
             i18n.t("ctx.edit"),
             palette.text_primary,
             Message::StartEdit(msg.id),
@@ -103,14 +105,13 @@ pub fn message_context_menu<'a>(
     if let Some(MediaAttachment::Document { file_name, .. }) = &msg.media {
         items = items.push(menu_row(
             palette,
-            "⬇",
+            icons::download(16.0, icon_col).into(),
             i18n.t("ctx.save_media"),
             palette.text_primary,
             Message::DownloadDocument(msg.id, file_name.clone()),
         ));
     }
 
-    // Subtle divider before Delete
     let div_col = palette.border;
     items = items.push(
         container(Space::new().width(Length::Fill).height(1))
@@ -120,18 +121,16 @@ pub fn message_context_menu<'a>(
 
     items = items.push(menu_row(
         palette,
-        "🗑",
+        icons::trash(16.0, palette.danger).into(),
         i18n.t("ctx.delete"),
         palette.danger,
         Message::DeleteMessage(msg.id),
     ));
 
-    let menu_card = container(items)
-        .width(Length::Fixed(menu_w))
-        .style({
-            let p = palette.clone();
-            move |_| modal_card_style(&p)
-        });
+    let menu_card = container(items).width(Length::Fixed(menu_w)).style({
+        let p = palette.clone();
+        move |_| modal_card_style(&p)
+    });
 
     let popup = column![rx_bar, menu_card].spacing(6);
 
@@ -145,15 +144,16 @@ pub fn chat_context_menu<'a>(
     anchor: Point,
     window_size: Size,
 ) -> Element<'a, Message> {
-    let menu_w = 230.0_f32;
-    let menu_h = 225.0_f32;
+    let menu_w = 232.0_f32;
+    let menu_h = 228.0_f32;
     let (left, top) = clamp_menu_pos(anchor, menu_w, menu_h, window_size);
 
+    let icon_col = palette.text_secondary;
     let mut items = Column::new().spacing(2).padding([6, 6]);
 
     items = items.push(menu_row(
         palette,
-        "📌",
+        icons::pin(16.0, icon_col).into(),
         if dialog.pinned {
             i18n.t("ctx.unpin_chat")
         } else {
@@ -165,7 +165,11 @@ pub fn chat_context_menu<'a>(
 
     items = items.push(menu_row(
         palette,
-        if dialog.unread_count > 0 { "✓" } else { "●" },
+        if dialog.unread_count > 0 {
+            icons::check_circle(16.0, icon_col).into()
+        } else {
+            icons::unread_dot(16.0, icon_col).into()
+        },
         if dialog.unread_count > 0 {
             i18n.t("ctx.mark_read")
         } else {
@@ -177,7 +181,11 @@ pub fn chat_context_menu<'a>(
 
     items = items.push(menu_row(
         palette,
-        if dialog.muted { "🔔" } else { "🔕" },
+        if dialog.muted {
+            icons::bell(16.0, icon_col).into()
+        } else {
+            icons::bell_off(16.0, icon_col).into()
+        },
         if dialog.muted {
             i18n.t("ctx.unmute")
         } else {
@@ -189,7 +197,7 @@ pub fn chat_context_menu<'a>(
 
     items = items.push(menu_row(
         palette,
-        "📦",
+        icons::archive(16.0, icon_col).into(),
         if dialog.archived {
             i18n.t("ctx.unarchive")
         } else {
@@ -208,34 +216,32 @@ pub fn chat_context_menu<'a>(
 
     items = items.push(menu_row(
         palette,
-        "ℹ",
+        icons::info_circle(16.0, palette.accent).into(),
         i18n.t("ctx.chat_info"),
         palette.accent,
         Message::InspectChatInfo(dialog.id),
     ));
 
-    let menu_card = container(items)
-        .width(Length::Fixed(menu_w))
-        .style({
-            let p = palette.clone();
-            move |_| modal_card_style(&p)
-        });
+    let menu_card = container(items).width(Length::Fixed(menu_w)).style({
+        let p = palette.clone();
+        move |_| modal_card_style(&p)
+    });
 
     overlay_positioned(menu_card.into(), left, top)
 }
 
 fn menu_row<'a>(
     palette: &TelegramPalette,
-    icon: &str,
+    icon: Element<'a, Message>,
     label: &str,
     fg: tg_theme::Rgba,
     msg: Message,
 ) -> Element<'a, Message> {
     button(
         row![
-            container(text(icon.to_string()).size(14))
-                .width(Length::Fixed(22.0))
-                .center_x(Length::Fixed(22.0)),
+            container(icon)
+                .width(Length::Fixed(20.0))
+                .center_x(Length::Fixed(20.0)),
             text(label.to_string()).size(13).color(to_color(fg)),
         ]
         .spacing(10)

@@ -12,7 +12,7 @@ use iced::widget::{
 };
 use iced::{Alignment, ContentFit, Element, Font, Length};
 use tg_i18n::{I18n, is_text_rtl};
-use tg_mtproto::{ChatKind, ChatMessage, DialogItem, MediaAttachment};
+use tg_mtproto::{ChatKind, ChatMessage, DialogItem, MediaAttachment, SavedGifItem, StickerPack};
 use tg_theme::{CustomizationConfig, TelegramPalette, peer_color};
 
 use crate::message::{Message, PickerTab};
@@ -60,6 +60,10 @@ pub fn chat_view<'a>(
     silent_send: bool,
     show_emoji_picker: bool,
     picker_tab: PickerTab,
+    is_live: bool,
+    sticker_packs: &[StickerPack],
+    selected_pack_id: Option<i64>,
+    saved_gifs: &[SavedGifItem],
     media_cache: &AnimatedMediaCache,
     anim_elapsed_ms: u64,
     chat_search_open: bool,
@@ -465,6 +469,10 @@ pub fn chat_view<'a>(
             palette,
             i18n,
             picker_tab,
+            is_live,
+            sticker_packs,
+            selected_pack_id,
+            saved_gifs,
             media_cache,
             anim_elapsed_ms,
         ));
@@ -610,7 +618,7 @@ fn render_message_bubble<'a>(
             } else {
                 container(
                     column![
-                        text(emoji.clone()).size(68),
+                        text(emoji.clone()).font(icons::emoji_font()).size(64),
                         text(pack_name.clone())
                             .size(10.5)
                             .color(to_color(palette.msg_service_text)),
@@ -894,7 +902,7 @@ fn render_reactions_row<'a>(
         r_row = r_row.push(
             button(
                 row![
-                    text(r.emoji.clone()).size(12.5),
+                    text(r.emoji.clone()).font(icons::emoji_font()).size(13),
                     text(i18n.fmt_number(r.count))
                         .size(11.5)
                         .font(Font {

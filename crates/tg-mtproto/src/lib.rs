@@ -17,7 +17,8 @@ pub use phone::{
 };
 pub use types::{
     AccountProfile, AuthStage, ChatFolder, ChatKind, ChatMessage, DialogItem, MediaAttachment,
-    PollOption, ReactionCount, TelegramCommand, TelegramEvent,
+    PollOption, ReactionCount, SavedGifItem, StickerItem, StickerPack, TelegramCommand,
+    TelegramDocRef, TelegramEvent,
 };
 
 /// Active Telegram MTProto TL Schema Layer compiled into this binary.
